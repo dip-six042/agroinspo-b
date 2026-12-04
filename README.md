@@ -53,11 +53,12 @@ Demo password for every seeded account: `agroinspo-demo-2026`.
 | `APP_URL` | `https://agroinspo-f.vercel.app` |
 | `ALLOWED_ORIGINS` | `https://agroinspo-f.vercel.app` |
 | `API_PUBLIC_URL` | `https://agroinspo-b.onrender.com` |
-| `DATABASE_FILE` | `./data/agroinspo.db` |
-| `UPLOAD_DIR` | `./data/uploads` |
-| `SEED_PASSWORD` | `agroinspo-demo-2026` |
-| `ALLOW_SEED` | `1` |
-| `KORA_MODE` | `dummy` |
-| `VIDEO_PROVIDER` | `dummy` |
+| `DATABASE_FILE` | `/var/data/agroinspo.db` |
+| `UPLOAD_DIR` | `/var/data/uploads` |
+| `ADMIN_EMAIL` | set in the Render dashboard, not in git |
+| `ADMIN_NAME` | set in the Render dashboard, not in git |
+| `ADMIN_PASSWORD` | set in the Render dashboard, at least 12 characters |
+| `KORA_MODE` | `dummy` until a real Kora account is connected |
+| `VIDEO_PROVIDER` | `dummy` until an Agora account is connected |
 
-Start command: `npm run seed && npm start`. Render sets `PORT`. The free disk is wiped on redeploy, and the seed puts the demo accounts back. If the Vercel URL is not `https://agroinspo-f.vercel.app`, change `APP_URL` and `ALLOWED_ORIGINS` to that origin with no trailing slash and no spaces.
+The service plan is Starter, with a 1 GB disk mounted at `/var/data`. Start command: `npm start`. Render sets `PORT`. Demo seed data is not loaded in production. The first admin is created on startup from `ADMIN_EMAIL` and `ADMIN_PASSWORD`. If the Vercel URL is not `https://agroinspo-f.vercel.app`, change `APP_URL` and `ALLOWED_ORIGINS` to that origin with no trailing slash and no spaces.
