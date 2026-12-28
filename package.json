@@ -3,16 +3,23 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
-  "description": "Agro Inspo API: zero-dependency Node server with SQLite (node:sqlite).",
+  "description": "Agro Inspo API: Node server with its data in MongoDB (or SQLite when MONGODB_URI is not set).",
   "scripts": {
     "build": "node --check src/index.js",
     "start": "node --env-file-if-exists=.env --disable-warning=ExperimentalWarning src/index.js",
     "dev": "node --watch --env-file-if-exists=.env --disable-warning=ExperimentalWarning src/index.js",
     "seed": "node --env-file-if-exists=.env --disable-warning=ExperimentalWarning scripts/seed.js",
     "test": "node --disable-warning=ExperimentalWarning --test \"test/*.test.js\"",
-    "create-admin": "node --env-file-if-exists=.env --disable-warning=ExperimentalWarning scripts/create-admin.js"
+    "create-admin": "node --env-file-if-exists=.env --disable-warning=ExperimentalWarning scripts/create-admin.js",
+    "test:mongo": "node --disable-warning=ExperimentalWarning --import ./test/mongo/setup.js --test \"test/*.test.js\" && node --disable-warning=ExperimentalWarning --test test/mongo/store.test.js"
   },
   "engines": {
     "node": ">=22.13"
+  },
+  "dependencies": {
+    "mongodb": "^8.0.0"
+  },
+  "devDependencies": {
+    "mongodb-memory-server-core": "^12.1.0"
   }
 }

@@ -21,6 +21,10 @@ services:
         value: https://agroinspo.com,https://www.agroinspo.com,https://agroinspo-f.vercel.app
       - key: API_PUBLIC_URL
         value: https://agroinspo-b.onrender.com
+      # MongoDB Atlas link, entered in the Render dashboard, never committed. Once set, all data and uploads live in
+      # MongoDB; the first start copies them from the disk below, which can be removed after checking the result.
+      - key: MONGODB_URI
+        sync: false
       - key: DATABASE_FILE
         value: /var/data/agroinspo.db
       - key: UPLOAD_DIR

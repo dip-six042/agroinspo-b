@@ -15,7 +15,18 @@ const here = dirname(fileURLToPath(import.meta.url));
 const DIST = process.env.STATIC_DIR || join(here, '..', '..', 'frontend', 'dist');
 const PORT = Number(process.env.PORT || 8787);
 
-const db = openDatabase();
+const uploadDir = process.env.UPLOAD_DIR || join(here, '..', 'data', 'uploads');
+let db;
+if (process.env.MONGODB_URI?.trim()) {
+  const { openMongo } = await import('./mongo.js');
+  try {
+    db = await openMongo({ importFile: process.env.DATABASE_FILE || join(here, '..', 'data', 'agroinspo.db'), uploadDir });
+  } catch (err) {
+    // Stop instead of quietly using another database.
+    console.error(err.message);
+    process.exit(1);
+  }
+} else db = openDatabase();
 
 // First admin from the environment (ADMIN_EMAIL / ADMIN_PASSWORD), for hosts without a shell such as
 // Render's free plan. Only creates the account when it's missing, so a password changed in the app is kept.
@@ -23,6 +34,7 @@ if (process.env.ADMIN_EMAIL) {
   try {
     if (upsertAdmin(db, { email: process.env.ADMIN_EMAIL, name: process.env.ADMIN_NAME, password: process.env.ADMIN_PASSWORD, reset: false }) === 'created')
       console.log(`Created admin ${process.env.ADMIN_EMAIL.trim().toLowerCase()} from ADMIN_EMAIL.`);
+    await db.flush?.();
   } catch (e) {
     console.error(`Admin not created: ${e.message}`);
   }
@@ -32,6 +44,15 @@ const api = createApp({ db, mailer: createMailer(db) });
 // Reminders, listing expiry and other scheduled work.
 setInterval(() => api.tick(), 60_000).unref();
 api.tick();
+if (db.flush) {
+  // Work that finishes after a reply, such as email delivery results.
+  setInterval(() => db.flush().catch((err) => !db.fenced && console.error('[mongo] Save failed:', err.name, err.code ?? '')), 2000).unref();
+  for (const sig of ['SIGTERM', 'SIGINT'])
+    process.once(sig, async () => {
+      await db.close().catch((err) => console.error('[mongo] Last save failed:', err.name));
+      process.exit(0);
+    });
+}
 
 const TYPES = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml',
