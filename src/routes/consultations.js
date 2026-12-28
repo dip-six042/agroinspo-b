@@ -214,8 +214,12 @@ export function registerConsultations(kit) {
         ctx.user.id, new Date(t.getTime() + duration * MIN).toISOString(), iso
       );
       if (overlap) continue;
-      db.run('INSERT OR IGNORE INTO availability_slots (id, specialist_id, starts_at, duration_min, created_at) VALUES (?,?,?,?,?)', newId(), ctx.user.id, iso, duration, now());
-      added++;
+      // A time that was removed earlier can be offered again.
+      added += Number(db.run(
+        `INSERT INTO availability_slots (id, specialist_id, starts_at, duration_min, created_at) VALUES (?,?,?,?,?)
+         ON CONFLICT(specialist_id, starts_at) DO UPDATE SET status = 'open', held_until = NULL, duration_min = excluded.duration_min WHERE status = 'removed'`,
+        newId(), ctx.user.id, iso, duration, now()
+      ).changes);
     }
     return { added };
   }, { auth: true });
@@ -297,6 +301,8 @@ export function registerConsultations(kit) {
       if (new Date(s.starts_at).getTime() < Date.now() + HOUR) throw bad('Choose a time at least an hour from now.');
       if (s.duration_min < service.duration_min) throw bad(`This service needs a ${service.duration_min}-minute slot.`);
       db.run("UPDATE availability_slots SET status = 'held', held_until = ? WHERE id = ?", new Date(Date.now() + SLOT_HOLD_MINUTES * MIN).toISOString(), s.id);
+      // Whoever let their checkout lapse loses the time, so paying late can't double-book it (they're refunded).
+      db.run("UPDATE bookings SET status = 'cancelled', cancel_reason = 'Checkout not completed in time', updated_at = ? WHERE slot_id = ? AND status = 'payment_pending'", now(), s.id);
       const commission = Math.round(service.price_ngn * COMMISSION.consultation);
       db.run(
         `INSERT INTO bookings (id, service_id, specialist_id, client_id, slot_id, starts_at, duration_min, mode, objective, price_ngn, commission_ngn, room_id, created_at, updated_at)
@@ -339,6 +345,13 @@ export function registerConsultations(kit) {
     notify(b.specialist_id, 'booking', 'New consultation booked', `${client.name} · ${when(b.starts_at)}`, `booking:${b.id}`);
     notify(b.client_id, 'booking', 'Consultation confirmed', `${when(b.starts_at)}. Join from My consultations 10 minutes before.`, `booking:${b.id}`);
   };
+  // Refunded directly from the payments screen: the session is off and the time is free again.
+  fulfil['consultation:refunded'] = (payment) => {
+    const b = db.get("SELECT * FROM bookings WHERE id = ? AND status IN ('confirmed','disputed')", payment.subject_id);
+    if (!b || payment.refunded_ngn < payment.amount_ngn) return;
+    db.run("UPDATE bookings SET status = 'refunded', updated_at = ? WHERE id = ?", now(), b.id);
+    if (new Date(b.starts_at).getTime() > Date.now() + HOUR) db.run("UPDATE availability_slots SET status = 'open', held_until = NULL WHERE id = ?", b.slot_id);
+  };
   fulfil['consultation:failed'] = (payment) => {
     const b = db.get('SELECT * FROM bookings WHERE id = ?', payment.subject_id);
     if (b?.status !== 'payment_pending') return;
@@ -371,12 +384,18 @@ export function registerConsultations(kit) {
     });
     let refunded = 0;
     if (b.payment_id && refund) {
-      const p = await kit.refundPayment(b.payment_id, undefined, `Consultation cancelled by ${by}`, ctx.user);
-      refunded = p.refunded_ngn;
-      db.run("UPDATE bookings SET status = 'refunded', updated_at = ? WHERE id = ?", now(), b.id);
+      try {
+        const p = await kit.refundPayment(b.payment_id, undefined, `Consultation cancelled by ${by}`, ctx.user);
+        refunded = p.refunded_ngn;
+        db.run("UPDATE bookings SET status = 'refunded', updated_at = ? WHERE id = ?", now(), b.id);
+      } catch (err) {
+        // The booking is already cancelled, so flag the payment for finance instead of losing the refund.
+        console.error('[refund] booking', b.id, err.message);
+        db.run("UPDATE payments SET status = 'under_review', updated_at = ? WHERE id = ?", now(), b.payment_id);
+      }
     }
     const other = isClient ? b.specialist_id : b.client_id;
-    notify(other, 'booking', 'Consultation cancelled', `${when(b.starts_at)}${reason ? ` · ${reason}` : ''}${!isClient && b.payment_id ? ' You’ve been refunded in full.' : ''}`, `booking:${b.id}`);
+    notify(other, 'booking', 'Consultation cancelled', `${when(b.starts_at)}${reason ? ` · ${reason}` : ''}${!isClient && b.payment_id ? (refunded ? ' You’ve been refunded in full.' : ' Your refund is being processed.') : ''}`, `booking:${b.id}`);
     return { refundedNgn: refunded };
   }
 

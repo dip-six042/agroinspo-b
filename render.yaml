@@ -16,9 +16,9 @@ services:
       - key: NODE_ENV
         value: production
       - key: APP_URL
-        value: https://agroinspo-f.vercel.app
+        value: https://agroinspo.com
       - key: ALLOWED_ORIGINS
-        value: https://agroinspo-f.vercel.app
+        value: https://agroinspo.com,https://www.agroinspo.com,https://agroinspo-f.vercel.app
       - key: API_PUBLIC_URL
         value: https://agroinspo-b.onrender.com
       - key: DATABASE_FILE
@@ -32,6 +32,11 @@ services:
         sync: false
       - key: ADMIN_PASSWORD
         sync: false
+      # Email (Resend). The key is entered in the Render dashboard, never committed.
+      - key: RESEND_API_KEY
+        sync: false
+      - key: EMAIL_FROM
+        value: Agro Inspo <no-reply@agroinspo.com>
       - key: ALLOW_PAYOUT_SELF_APPROVAL
         value: "1"
       - key: KORA_MODE

@@ -158,7 +158,7 @@ export function registerTeam(kit) {
       id, biz.id, email, role, ctx.user.id, new Date(Date.now() + 14 * DAY).toISOString(), now());
     audit(ctx, 'business_team.invited', 'user', biz.id, { email, role });
     const name = bizName(biz.id);
-    await mailer.send({
+    void mailer.send({
       to: email,
       subject: `${name} invited you to their team on Agro Inspo`,
       text: `${ctx.user.name} invited you to join ${name} on Agro Inspo as ${TEAM_ROLES[role].label}.\n\n${TEAM_ROLES[role].description}\n\n` +
