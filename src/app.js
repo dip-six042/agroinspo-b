@@ -11,6 +11,8 @@ import {
   inFuture,
   createRateLimiter
 } from './security.js';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createPaymentProvider } from './payments.js';
 import { createVideoProvider } from './video.js';
@@ -20,7 +22,7 @@ import { registerEvents } from './routes/events.js';
 import { registerInvestment } from './routes/investment.js';
 import { registerConsultations } from './routes/consultations.js';
 import { registerFinance } from './routes/finance.js';
-import { registerBooks } from './routes/books.js';
+import { registerBooks, sniff } from './routes/books.js';
 import { registerCreators } from './routes/creators.js';
 import { registerMessages } from './routes/messages.js';
 import { registerBusiness } from './routes/business.js';
@@ -525,9 +527,38 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
     const body = str(ctx.body.body, 'Post', { min: kind === 'article' ? 300 : 2, max: kind === 'article' ? 20000 : 5000 });
     const id = newId();
     const t = now();
-    db.run('INSERT INTO posts (id, author_id, topic, body, kind, created_at, updated_at) VALUES (?,?,?,?,?,?,?)', id, ctx.user.id, topic, body, kind, t, t);
+    const photo = ctx.body.photoId
+      ? db.get('SELECT id FROM post_photos WHERE id = ? AND owner_id = ? AND post_id IS NULL', String(ctx.body.photoId), ctx.user.id)
+      : null;
+    if (ctx.body.photoId && !photo) throw bad('That photo is no longer available. Add it again.');
+    db.run('INSERT INTO posts (id, author_id, topic, body, image_url, kind, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)',
+      id, ctx.user.id, topic, body, photo ? `/api/post-photos/${photo.id}` : '', kind, t, t);
+    if (photo) db.run('UPDATE post_photos SET post_id = ? WHERE id = ?', id, photo.id);
     return { status: 201, body: { post: loadPosts(ctx.user.id, 'p.id = :id', { id }, 1)[0] } };
   }, { auth: true });
+
+  const PHOTO_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+  route('POST', '/api/posts/photos', (ctx) => {
+    requireVerified(ctx);
+    if (!limit(`photo:${ctx.user.id}`, 20, 60 * 60_000)) throw new HttpError(429, 'rate_limited', 'You’ve added a lot of photos. Try again later.');
+    if (!sniff(ctx.rawBody, ctx.contentType)) throw bad('That file isn’t a photo we can read. Use a JPG, PNG or WebP picture.');
+    const id = newId();
+    mkdirSync(cfg.uploadDir, { recursive: true });
+    writeFileSync(join(cfg.uploadDir, id), ctx.rawBody);
+    db.run('INSERT INTO post_photos (id, owner_id, mime, size_bytes, created_at) VALUES (?,?,?,?,?)', id, ctx.user.id, ctx.contentType, ctx.rawBody.length, now());
+    return { status: 201, body: { photoId: id, imageUrl: `/api/post-photos/${id}` } };
+  }, { auth: true, raw: { types: PHOTO_TYPES, maxBytes: 4 * 1024 * 1024 } });
+
+  // A photo is public only while its post is; before that, only the person who added it can see it.
+  route('GET', '/api/post-photos/:id', (ctx) => {
+    const f = db.get(
+      `SELECT f.*, p.status AS post_status, u.status AS owner_status FROM post_photos f
+       JOIN users u ON u.id = f.owner_id LEFT JOIN posts p ON p.id = f.post_id WHERE f.id = ?`, ctx.params.id);
+    const mine = f && ctx.user && (ctx.user.id === f.owner_id || ctx.user.role === 'admin');
+    const path = f && join(cfg.uploadDir, f.id);
+    if (!f || !(mine || (f.post_status === 'published' && f.owner_status === 'active')) || !existsSync(path)) throw new HttpError(404, 'not_found', 'Not found.');
+    return { file: { buffer: readFileSync(path), mime: f.mime, filename: `photo.${f.mime.split('/')[1]}`, inline: true } };
+  });
 
   route('DELETE', '/api/posts/:id', (ctx) => {
     const p = getPostOr404(ctx.params.id);
@@ -836,6 +867,7 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
            WHEN 'ad' THEN (SELECT 'Advert: ' || headline || ' — ' || body FROM ad_campaigns WHERE id = r.target_id)
            WHEN 'listing' THEN (SELECT 'Listing: ' || title || ' — ' || description FROM business_listings WHERE id = r.target_id)
            ELSE (SELECT name || ' · ' || email FROM users WHERE id = r.target_id) END AS target_preview,
+         CASE WHEN r.target_type = 'post' THEN (SELECT image_url FROM posts WHERE id = r.target_id) END AS target_image,
          CASE r.target_type
            WHEN 'post' THEN (SELECT author_id FROM posts WHERE id = r.target_id)
            WHEN 'comment' THEN (SELECT author_id FROM comments WHERE id = r.target_id)
@@ -853,7 +885,7 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
         id: r.id, targetType: r.target_type, targetId: r.target_id, reason: r.reason, details: r.details,
         status: r.status, action: r.action, note: r.resolution_note, createdAt: r.created_at, resolvedAt: r.resolved_at,
         reporter: { id: r.reporter_id, name: r.reporter_name },
-        targetPreview: String(r.target_preview || '').slice(0, 300), targetOwnerId: r.target_owner_id
+        targetPreview: String(r.target_preview || '').slice(0, 300), targetImageUrl: r.target_image || '', targetOwnerId: r.target_owner_id
       }))
     };
   }, { roles: ['admin'] });

@@ -149,3 +149,25 @@ test('investment export neutralises spreadsheet formulas from the public form', 
   await client()('POST', '/api/investment/waitlist', { consent: true, fullName: '=HYPERLINK("x")', email: 'i@test.ng', phone: '08012345678', sector: 'crops', country: 'Nigeria', location: 'Lagos' });
   assert.match((await admin.c('GET', '/api/admin/investment/export')).text, /"'=HYPERLINK/);
 });
+
+test('a post can carry a photo, which is public only while the post is', async () => {
+  const jpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64)]);
+  const login = await fetch(base + '/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: db.get('SELECT email FROM users WHERE id = ?', farmer.id).email, password: 'a-good-password' }) });
+  const Cookie = login.headers.getSetCookie()[0].split(';')[0];
+  const send = (body, type = 'image/jpeg', headers = { Cookie }) => fetch(base + '/api/posts/photos', { method: 'POST', headers: { 'Content-Type': type, ...headers }, body });
+  assert.equal((await send(jpg, 'image/jpeg', {})).status, 401);
+  assert.equal((await send(Buffer.from('<svg onload=alert(1)>'))).status, 400);
+  assert.equal((await send(jpg, 'image/svg+xml')).status, 415);
+  const { photoId, imageUrl } = await (await send(jpg)).json();
+  assert.equal((await fetch(base + imageUrl)).status, 404, 'hidden before posting');
+  assert.equal((await other.c('POST', '/api/posts', { topic: 'crops', body: 'Not my photo', photoId })).status, 400);
+  const made = await farmer.c('POST', '/api/posts', { topic: 'crops', body: 'Leaf spots on my maize', photoId });
+  assert.equal(made.post.imageUrl, imageUrl);
+  assert.equal((await farmer.c('POST', '/api/posts', { topic: 'crops', body: 'Same photo twice', photoId })).status, 400);
+  const seen = await fetch(base + imageUrl);
+  assert.equal(seen.status, 200);
+  assert.equal(seen.headers.get('content-type'), 'image/jpeg');
+  await farmer.c('DELETE', `/api/posts/${made.post.id}`);
+  assert.equal((await fetch(base + imageUrl)).status, 404, 'hidden after the post is deleted');
+});
