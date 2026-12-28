@@ -220,7 +220,7 @@ export function registerAds(kit) {
   });
 
   const viewerKey = (ctx) => ctx.user ? ctx.user.id
-    : 'anon:' + createHash('sha256').update(`${ctx.req.socket.remoteAddress}|${ctx.req.headers['user-agent'] || ''}|${cfg.sessionSecret || 'agro'}`).digest('hex').slice(0, 24);
+    : 'anon:' + createHash('sha256').update(`${ctx.ip}|${ctx.req.headers['user-agent'] || ''}|${cfg.sessionSecret || 'agro'}`).digest('hex').slice(0, 24);
   const record = (ctx, adId, kind) => {
     const live = db.get(`SELECT a.id FROM ad_campaigns a JOIN users u ON u.id = a.business_id WHERE a.id = :id AND ${LIVE}`, { id: adId, today: today() });
     if (!live) return false;

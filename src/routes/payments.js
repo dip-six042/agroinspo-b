@@ -106,7 +106,17 @@ export function registerPayments(kit) {
    * Refunds all or part of a successful payment through Kora, then reverses the matching
    * ledger entries in proportion. Returns the updated payment row.
    */
-  kit.refundPayment = async (paymentId, amountNgn, reason, actor) => {
+  const refunding = new Set(); // one refund at a time per payment, so a double click can't refund twice
+  kit.refundPayment = async (paymentId, ...rest) => {
+    if (refunding.has(paymentId)) throw new HttpError(409, 'refund_in_progress', 'A refund for this payment is already in progress.');
+    refunding.add(paymentId);
+    try {
+      return await refundOnce(paymentId, ...rest);
+    } finally {
+      refunding.delete(paymentId);
+    }
+  };
+  const refundOnce = async (paymentId, amountNgn, reason, actor) => {
     const p = db.get('SELECT * FROM payments WHERE id = ?', paymentId);
     if (!p) throw new HttpError(404, 'not_found', 'Payment not found.');
     if (!['successful', 'partially_refunded', 'under_review'].includes(p.status)) throw new HttpError(409, 'not_refundable', 'Only completed payments can be refunded.');
@@ -227,5 +237,6 @@ document.getElementById('st').textContent=r.ok?(outcome==='success'?'successful'
     const body = { event: success ? 'charge.success' : 'charge.failed', data };
     handleWebhook(body, signKoraPayload(data, payments.secret));
     return { ok: true };
-  });
+    // The test page is served by the API itself, so its origin isn't in ALLOWED_ORIGINS. It uses no cookies.
+  }, { webhook: true });
 }

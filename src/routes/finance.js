@@ -18,7 +18,7 @@ const csvCell = (v) => {
   // Neutralise spreadsheet formulas and quote everything.
   return `"${(/^[=+\-@]/.test(s) ? "'" + s : s).replace(/"/g, '""')}"`;
 };
-const csv = (rows) => rows.map((r) => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
+export const csv = (rows) => rows.map((r) => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
 
 export function registerFinance(kit) {
   const { db, route, audit, notify, payments, ledger, HttpError, bad, str, oneOf, requireActive } = kit;
@@ -207,7 +207,10 @@ export function registerFinance(kit) {
       db.run("UPDATE payouts SET status = 'processing' WHERE id = ?", p.id);
       let r;
       try {
-        r = await payments.payout({
+        // The account must still be the one that was checked when the batch was prepared. Otherwise a
+        // hijacked login could swap it after preparation and skip the 24-hour wait.
+        if (!acct || acct.updated_at > p.created_at) r = { status: 'failed', reason: 'The payout account changed after this batch was prepared.' };
+        else r = await payments.payout({
           reference: p.reference, amountNgn: p.amount_ngn, bankCode: acct.bank_code, accountNumber: acct.account_number,
           accountName: acct.account_name, narration: 'Agro Inspo earnings', email: user.email
         });
@@ -392,6 +395,7 @@ export function registerFinance(kit) {
       const p = await kit.refundPayment(paymentId, refundNgn, `Support: ${t.title}`, ctx.user);
       if (t.subject_type === 'book_purchase' && p.refunded_ngn >= p.amount_ngn)
         db.run("UPDATE book_purchases SET status = 'refunded' WHERE id = ?", t.subject_id); // access is withdrawn with a full refund
+      if (t.subject_type === 'event_ticket') kit.fulfil['event_ticket:refunded'](p);
       if (t.subject_type === 'booking') db.run("UPDATE bookings SET status = ?, updated_at = ? WHERE id = ?", p.refunded_ngn >= p.amount_ngn ? 'refunded' : 'completed', now(), t.subject_id);
     } else if (t.subject_type === 'booking') {
       db.run("UPDATE bookings SET status = 'completed', updated_at = ? WHERE id = ? AND status = 'disputed'", now(), t.subject_id);

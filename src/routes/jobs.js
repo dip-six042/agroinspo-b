@@ -142,7 +142,7 @@ export function registerJobs(kit) {
     if (q.get('payMin')) (where.push('COALESCE(j.pay_max, j.pay_min, 0) >= :payMin'), (params.payMin = Number(q.get('payMin')) || 0));
     const rows = db.all(
       `${SELECT_JOB} WHERE ${where.join(' AND ')}
-       ORDER BY (j.plan = 'featured') DESC, j.published_at DESC LIMIT ${Math.min(Number(q.get('limit')) || 50, 100)}`,
+       ORDER BY (j.plan = 'featured') DESC, j.published_at DESC LIMIT ${Math.min(Math.max(Math.trunc(Number(q.get('limit'))) || 50, 1), 100)}`,
       params
     );
     return { jobs: rows.map((j) => jobView(j, ctx.user?.id)) };
@@ -234,11 +234,14 @@ export function registerJobs(kit) {
     const j = ownJob(ctx, ctx.params.id);
     if (!['published', 'expired', 'paused'].includes(j.status)) throw bad('Only live, paused or expired listings can be renewed.');
     const plan = oneOf(ctx.body.plan || j.plan, Object.keys(JOB_PLANS), 'Plan');
-    if (j.closing_date < today()) throw bad('Move the closing date forward before renewing.');
+    // Expired listings can't be edited, so a new closing date comes with the renewal.
+    const closing = ctx.body.closingDate ? String(ctx.body.closingDate) : j.closing_date;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(closing) || closing < today()) throw bad('Choose a new closing date, today or later.');
+    if (closing > new Date(Date.now() + 120 * DAY).toISOString().slice(0, 10)) throw bad('Closing date can be at most 120 days away.');
     const p = JOB_PLANS[plan];
     const payment = await kit.createPayment({
       user: ctx.user, purpose: 'job_listing', subjectId: j.id, amountNgn: p.priceNgn,
-      description: `Renewal, ${p.label}: ${j.title}`, meta: { kind: 'renew', plan }, returnPath: 'jobs:mine'
+      description: `Renewal, ${p.label}: ${j.title}`, meta: { kind: 'renew', plan, closingDate: closing }, returnPath: 'jobs:mine'
     });
     return { checkoutUrl: payment.checkout_url, reference: payment.reference, amountNgn: p.priceNgn };
   }, { auth: true });
@@ -251,8 +254,11 @@ export function registerJobs(kit) {
     if (meta.kind === 'renew') {
       const from = j.expires_at && j.expires_at > now() ? new Date(j.expires_at).getTime() : Date.now();
       const expires = new Date(from + JOB_PLANS[meta.plan].days * DAY).toISOString();
-      db.run("UPDATE jobs SET status = 'published', plan = ?, expires_at = ?, updated_at = ? WHERE id = ?", meta.plan, expires, now(), j.id);
-      notify(j.employer_id, 'job', 'Listing renewed', `“${j.title}” is live until ${expires.slice(0, 10)}.`, 'jobs:mine');
+      // Paying never skips a review: a listing edited or removed since checkout keeps that status.
+      const live = ['published', 'paused', 'expired'].includes(j.status);
+      db.run('UPDATE jobs SET status = ?, plan = ?, expires_at = ?, closing_date = ?, updated_at = ? WHERE id = ?',
+        live ? 'published' : j.status, meta.plan, expires, meta.closingDate || j.closing_date, now(), j.id);
+      notify(j.employer_id, 'job', 'Listing renewed', live ? `“${j.title}” is live until ${expires.slice(0, 10)}.` : `“${j.title}” is paid until ${expires.slice(0, 10)} and goes live after review.`, 'jobs:mine');
     } else {
       db.run("UPDATE jobs SET status = 'under_review', plan = ?, updated_at = ? WHERE id = ?", meta.plan || j.plan, now(), j.id);
       notify(j.employer_id, 'job', 'Listing sent for review', `We’ll check “${j.title}” and publish it, usually within one working day.`, 'jobs:mine');
@@ -398,7 +404,9 @@ export function registerJobs(kit) {
       id, j.id, ctx.user.id, coverNote, cvId, now(), now()
     );
     notify(j.employer_id, 'application', `New application: ${j.title}`, `${ctx.user.name} applied.`, 'jobs:mine');
-    return { status: 201, body: { application: { id, status: 'submitted' } } };
+    // Applying again after withdrawing reuses the earlier application, which keeps its id.
+    const appId = db.get('SELECT id FROM job_applications WHERE job_id = ? AND applicant_id = ?', j.id, ctx.user.id).id;
+    return { status: 201, body: { application: { id: appId, status: 'submitted' } } };
   }, { auth: true });
 
   route('GET', '/api/me/applications', (ctx) => ({

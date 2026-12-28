@@ -145,13 +145,16 @@ const authorOf = (row) => ({
   avatarUrl: row.author_avatar
 });
 
+/** Settings typed into a dashboard often carry a stray space or trailing slash. */
+const cleanUrl = (s) => s.trim().replace(/\/+$/, '');
+
 /* ---------- app ---------- */
 export function createApp({ db, mailer, payments, video, config = {} }) {
   payments = payments || createPaymentProvider();
   video = video || createVideoProvider();
   const cfg = {
-    appUrl: config.appUrl || process.env.APP_URL || 'http://localhost:3000',
-    allowedOrigins: config.allowedOrigins || (process.env.ALLOWED_ORIGINS || 'http://localhost:3000,http://localhost:8787').split(','),
+    appUrl: cleanUrl(config.appUrl || process.env.APP_URL || 'http://localhost:3000'),
+    allowedOrigins: config.allowedOrigins || (process.env.ALLOWED_ORIGINS || 'http://localhost:3000,http://localhost:8787').split(',').map(cleanUrl).filter(Boolean),
     secureCookies: config.secureCookies ?? process.env.NODE_ENV === 'production',
     exposeDevLinks: config.exposeDevLinks ?? process.env.NODE_ENV !== 'production',
     ipRateLimits: config.ipRateLimits ?? true,
@@ -202,10 +205,11 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
     return row.user_id;
   }
 
-  async function sendVerification(user) {
+  function sendVerification(user) {
     const token = issueToken(user.id, 'verify_email', VERIFY_TTL);
     const link = `${cfg.appUrl}/?verify=${token}`;
-    await mailer.send({
+    // Not awaited: a slow email provider must not hold up sign-up. send() never throws.
+    void mailer.send({
       to: user.email,
       subject: 'Confirm your Agro Inspo email',
       text: `Hi ${user.name},\n\nConfirm your email address to start posting and booking on Agro Inspo:\n${link}\n\nThis link expires in 48 hours.`
@@ -276,7 +280,11 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
   function restoreTarget(type, id) {
     if (type === 'post' || type === 'comment') db.run(`UPDATE ${type === 'post' ? 'posts' : 'comments'} SET status = 'published' WHERE id = ?`, id);
     if (type === 'job') db.run("UPDATE jobs SET status = 'published', updated_at = ? WHERE id = ?", now(), id);
-    if (type === 'event') db.run("UPDATE events SET status = 'scheduled', updated_at = ? WHERE id = ?", now(), id);
+    if (type === 'event') {
+      db.run("UPDATE events SET status = 'scheduled', updated_at = ? WHERE id = ?", now(), id);
+      // Tickets refunded when the event was removed don't come back with it.
+      db.run("UPDATE event_registrations SET status = 'cancelled' WHERE event_id = ? AND payment_id IN (SELECT id FROM payments WHERE status = 'refunded')", id);
+    }
     if (type === 'ad') db.run("UPDATE ad_campaigns SET status = 'approved', review_note = '', updated_at = ? WHERE id = ?", now(), id);
     if (type === 'listing') db.run("UPDATE business_listings SET status = 'published', updated_at = ? WHERE id = ?", now(), id);
   }
@@ -312,7 +320,7 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
     const user = db.get('SELECT * FROM users WHERE id = ?', id);
     ctx.user = user;
     audit(ctx, 'user.signup', 'user', id, { role });
-    const link = await sendVerification(user);
+    const link = sendVerification(user);
     startSession(ctx, id);
     return { status: 201, body: { user: meView(user), ...(cfg.exposeDevLinks ? { devVerifyLink: link } : {}) } };
   }, { rate: [10, 60_000] });
@@ -352,7 +360,7 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
     if (ctx.user.email_verified) return { ok: true, alreadyVerified: true };
     if (!limit(`resend:${ctx.user.id}`, 3, 60 * 60_000))
       throw new HttpError(429, 'rate_limited', 'You can request 3 verification emails per hour.');
-    const link = await sendVerification(ctx.user);
+    const link = sendVerification(ctx.user);
     return { ok: true, ...(cfg.exposeDevLinks ? { devVerifyLink: link } : {}) };
   }, { auth: true });
 
@@ -364,7 +372,8 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
     if (user && limit(`reset:${user.id}`, 3, 60 * 60_000)) {
       const token = issueToken(user.id, 'reset_password', RESET_TTL);
       link = `${cfg.appUrl}/?reset=${token}`;
-      await mailer.send({
+      // Not awaited: a slower response would reveal that the account exists. send() never throws.
+      void mailer.send({
         to: user.email,
         subject: 'Reset your Agro Inspo password',
         text: `Hi ${user.name},\n\nUse this link to choose a new password:\n${link}\n\nIt expires in 1 hour. If you didn't ask for this, ignore this email.`
@@ -849,13 +858,16 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
     };
   }, { roles: ['admin'] });
 
-  route('POST', '/api/admin/reports/:id/resolve', (ctx) => {
+  route('POST', '/api/admin/reports/:id/resolve', async (ctx) => {
     const r = db.get('SELECT * FROM reports WHERE id = ?', ctx.params.id);
     if (!r) throw new HttpError(404, 'not_found', 'Report not found.');
     if (r.status !== 'open') throw new HttpError(409, 'already_resolved', 'This report has already been resolved.');
     const action = oneOf(ctx.body.action, ['dismiss', 'remove_content', 'suspend_user'], 'Action');
     const note = str(ctx.body.note, 'Note', { min: 3, max: 1000 });
     if (action === 'remove_content' && r.target_type === 'user') throw bad('Use “suspend user” for reports about a member.');
+    // An upcoming event is cancelled properly, so ticket holders and sponsors are told and refunded.
+    const openEvent = action === 'remove_content' && r.target_type === 'event'
+      ? db.get("SELECT * FROM events WHERE id = ? AND status IN ('scheduled','live')", r.target_id) : null;
     db.tx(() => {
       let ownerId = r.target_type === 'user' ? r.target_id : null;
       if (r.target_type === 'post') ownerId = db.get('SELECT author_id FROM posts WHERE id=?', r.target_id)?.author_id;
@@ -864,7 +876,7 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
       if (r.target_type === 'event') ownerId = db.get('SELECT host_id FROM events WHERE id=?', r.target_id)?.host_id;
       if (r.target_type === 'ad') ownerId = db.get('SELECT business_id FROM ad_campaigns WHERE id=?', r.target_id)?.business_id;
       if (r.target_type === 'listing') ownerId = db.get('SELECT business_id FROM business_listings WHERE id=?', r.target_id)?.business_id;
-      if (action === 'remove_content') removeTarget(r.target_type, r.target_id);
+      if (action === 'remove_content' && !openEvent) removeTarget(r.target_type, r.target_id);
       if (action === 'suspend_user' && ownerId) {
         if (ownerId === ctx.user.id) throw bad('You can’t suspend yourself.');
         db.run("UPDATE users SET status = 'suspended', updated_at = ? WHERE id = ?", now(), ownerId);
@@ -885,7 +897,8 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
         notify(ownerId, 'moderation', action === 'suspend_user' ? 'Your account has been suspended' : 'Your content was removed',
           `${note} You can appeal this decision from Settings → Moderation.`, 'settings:moderation');
     });
-    return { ok: true };
+    const refundFailures = openEvent ? await kit.cancelEvent(ctx, openEvent, 'Removed by Agro Inspo moderators.') : 0;
+    return { ok: true, refundFailures };
   }, { roles: ['admin'] });
 
   route('GET', '/api/admin/appeals', () => ({
@@ -966,7 +979,13 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
     const out = {};
     for (const part of header.split(';')) {
       const i = part.indexOf('=');
-      if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+      if (i <= 0) continue;
+      const raw = part.slice(i + 1).trim();
+      try {
+        out[part.slice(0, i).trim()] = decodeURIComponent(raw);
+      } catch {
+        out[part.slice(0, i).trim()] = raw; // another script's malformed cookie shouldn't lock anyone out
+      }
     }
     return out;
   }
@@ -1002,7 +1021,7 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
   }
 
   async function handle(req, res) {
-    const url = new URL(req.url, 'http://local');
+    let url;
     const headers = {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
@@ -1012,7 +1031,7 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
     const ctx = {
       req,
       ip: String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '').split(',')[0].trim(),
-      query: url.searchParams,
+      query: new URLSearchParams(),
       params: {},
       body: {},
       user: null,
@@ -1030,6 +1049,8 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
     };
 
     try {
+      url = new URL(req.url, 'http://local');
+      ctx.query = url.searchParams;
       const match = routes.find((r) => r.method === req.method && r.re.test(url.pathname));
       if (!match) {
         const pathExists = routes.some((r) => r.re.test(url.pathname));
@@ -1099,7 +1120,8 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
       if (out && typeof out.status === 'number' && 'body' in out) send(out.status, out.body);
       else send(200, out ?? { ok: true });
     } catch (err) {
-      if (err instanceof HttpError) send(err.status, { error: { code: err.code, message: err.message } });
+      if (err instanceof URIError) send(400, { error: { code: 'invalid_input', message: 'That address or file name isn’t valid.' } });
+      else if (err instanceof HttpError) send(err.status, { error: { code: err.code, message: err.message } });
       else {
         console.error(err);
         send(500, { error: { code: 'server_error', message: 'Something went wrong on our side. Try again.' } });

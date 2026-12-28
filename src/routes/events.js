@@ -37,7 +37,7 @@ export function registerEvents(kit) {
       host: { id: e.host_id, name: e.host_name, title: e.host_title, role: e.host_role },
       registeredCount: e.registered_count,
       spotsLeft: e.capacity ? Math.max(0, e.capacity - e.registered_count) : null,
-      myRegistration: e.my_status || null,
+      myRegistration: e.my_status && e.my_status !== 'cancelled' ? e.my_status : null,
       isHost: !!isHost,
       replayAvailable: !!e.replay_published && !!e.replay_url,
       canJoin: e.status === 'live' || (e.status === 'scheduled' && Date.now() >= new Date(e.starts_at).getTime() - JOIN_EARLY_MIN * 60_000),
@@ -90,7 +90,8 @@ export function registerEvents(kit) {
     const when = oneOf(ctx.query.get('when') || 'upcoming', ['upcoming', 'past', 'replays', 'mine', 'hosting'], 'View');
     const where = [];
     const params = { viewer: ctx.user?.id ?? '' };
-    if (when === 'upcoming') where.push("e.status IN ('scheduled','live')");
+    // An event whose host never opened the room drops off the list once its time has passed.
+    if (when === 'upcoming') where.push("(e.status = 'live' OR (e.status = 'scheduled' AND datetime(e.starts_at, '+' || e.duration_min || ' minutes') > datetime('now')))");
     if (when === 'past') where.push("e.status = 'ended'");
     if (when === 'replays') where.push("e.status = 'ended' AND e.replay_published = 1 AND e.replay_url != ''");
     if (when === 'mine') {
@@ -149,10 +150,8 @@ export function registerEvents(kit) {
     return { event: view(getEvent(e.id, ctx.user), ctx.user) };
   }, { auth: true });
 
-  route('POST', '/api/events/:id/cancel', async (ctx) => {
-    const e = ownEvent(ctx, ctx.params.id);
-    if (!['scheduled', 'live'].includes(e.status)) throw bad('This event can’t be cancelled.');
-    const reason = str(ctx.body.reason, 'Reason', { min: 5, max: 500 });
+  /** Cancels an event, tells everyone, and refunds tickets and sponsors. Returns how many refunds failed. */
+  kit.cancelEvent = async (ctx, e, reason) => {
     db.tx(() => {
       db.run("UPDATE events SET status='cancelled', updated_at=? WHERE id=?", now(), e.id);
       for (const r of db.all("SELECT user_id, payment_id FROM event_registrations WHERE event_id = ? AND status = 'registered'", e.id)) {
@@ -173,7 +172,14 @@ export function registerEvents(kit) {
       }
     }
     for (const hook of kit.onEventCancelled) failed += (await hook(e, reason, ctx.user)) || 0;
-    return { ok: true, refundFailures: failed };
+    return failed;
+  };
+
+  route('POST', '/api/events/:id/cancel', async (ctx) => {
+    const e = ownEvent(ctx, ctx.params.id);
+    if (!['scheduled', 'live'].includes(e.status)) throw bad('This event can’t be cancelled.');
+    const reason = str(ctx.body.reason, 'Reason', { min: 5, max: 500 });
+    return { ok: true, refundFailures: await kit.cancelEvent(ctx, e, reason) };
   }, { auth: true });
 
   route('POST', '/api/events/:id/start', (ctx) => {
@@ -233,7 +239,8 @@ export function registerEvents(kit) {
   route('POST', '/api/events/:id/register', async (ctx) => {
     requireActive(ctx);
     const e = getEvent(ctx.params.id, ctx.user);
-    if (!['scheduled', 'live'].includes(e.status)) throw bad('Registration for this event is closed.');
+    const over = e.status === 'scheduled' && new Date(e.starts_at).getTime() + e.duration_min * 60_000 < Date.now();
+    if (over || !['scheduled', 'live'].includes(e.status)) throw bad('Registration for this event is closed.');
     if (e.host_id === ctx.user.id) throw bad('You’re hosting this event.');
     if (e.my_status === 'registered') return { status: 'registered' };
     if (e.capacity && e.registered_count >= e.capacity) throw new HttpError(409, 'full', 'This event is full.');
@@ -266,6 +273,11 @@ export function registerEvents(kit) {
     if (e) kit.ledger.recordSale({ sellerId: e.host_id, purpose: 'event_ticket', sourceId: payment.subject_id, payment,
       availableFrom: new Date(new Date(e.starts_at).getTime() + e.duration_min * 60000).toISOString() });
     notify(payment.user_id, 'event', 'Ticket confirmed', `${e?.title ?? 'Event'}. We’ll remind you before it starts.`, `event:${payment.subject_id}`);
+  };
+  // A fully refunded ticket no longer admits its holder.
+  fulfil['event_ticket:refunded'] = (payment) => {
+    if (payment.refunded_ngn >= payment.amount_ngn)
+      db.run("UPDATE event_registrations SET status = 'cancelled' WHERE event_id = ? AND user_id = ? AND payment_id = ?", payment.subject_id, payment.user_id, payment.id);
   };
   fulfil['event_ticket:failed'] = (payment) => {
     db.run("DELETE FROM event_registrations WHERE event_id=? AND user_id=? AND status='pending_payment'", payment.subject_id, payment.user_id);
@@ -334,8 +346,9 @@ export function registerEvents(kit) {
     return { ok: true };
   }, { auth: true });
 
-  /* ---------- scheduled: reminders ---------- */
+  /* ---------- scheduled: reminders, and closing rooms the host forgot to end ---------- */
   kit.ticks.push(async () => {
+    db.run("UPDATE events SET status = 'ended', ended_at = ?, updated_at = ? WHERE status = 'live' AND datetime(starts_at, '+' || duration_min || ' minutes', '+2 hours') < datetime('now')", now(), now());
     const soon = db.all(
       `SELECT r.event_id, r.user_id, r.reminded_24h, r.reminded_1h, e.title, e.starts_at, u.email, u.name, u.notif_prefs
        FROM event_registrations r JOIN events e ON e.id = r.event_id JOIN users u ON u.id = r.user_id

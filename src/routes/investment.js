@@ -1,6 +1,7 @@
 // Investment portal waiting list. Registrations are expressions of interest only.
 // Nothing in this module accepts money, and the portal cannot open itself when two years pass.
 import { newId, now } from '../security.js';
+import { csv } from './finance.js';
 
 const SECTORS = [
   'crops', 'livestock', 'poultry', 'aquaculture', 'processing',
@@ -76,7 +77,7 @@ export function registerInvestment(kit) {
       if (String(err.message || err).includes('UNIQUE')) throw new HttpError(409, 'duplicate', 'This email is already on the waiting list.');
       throw err;
     }
-    await mailer.send({
+    void mailer.send({
       to: email,
       subject: 'You’re on the Agro Inspo investment waiting list',
       text:
@@ -88,7 +89,7 @@ export function registerInvestment(kit) {
         `${cfg.appUrl || ''}\n`
     });
     return { status: 201, body: { ok: true, id } };
-  }, { rate: [8, 3600] });
+  }, { rate: [8, 3600_000] });
 
   const viewRow = (r) => ({
     id: r.id,
@@ -137,17 +138,16 @@ export function registerInvestment(kit) {
 
   route('GET', '/api/admin/investment/export', (ctx) => {
     const rows = filtered(ctx);
-    const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
     const header = ['Registered', 'Name', 'Email', 'Phone', 'Sector', 'Capacity NGN', 'Country', 'Location', 'Updates', 'Consent at'];
-    const lines = [header.join(',')];
+    const lines = [header];
     for (const r of rows) {
-      lines.push([r.created_at, r.full_name, r.email, r.phone, r.sector, r.capacity_ngn ?? '', r.country, r.location, r.updates_opt_in ? 'yes' : 'no', r.consent_at].map(esc).join(','));
+      lines.push([r.created_at, r.full_name, r.email, r.phone, r.sector, r.capacity_ngn ?? '', r.country, r.location, r.updates_opt_in ? 'yes' : 'no', r.consent_at]);
     }
     audit(ctx, 'investment.exported', 'investment_waitlist', '', { count: rows.length });
     return {
       file: {
         mime: 'text/csv; charset=utf-8',
-        buffer: Buffer.from(lines.join('\n'), 'utf8'),
+        buffer: Buffer.from('\ufeff' + csv(lines), 'utf8'),
         filename: 'agro-inspo-investment-waitlist.csv'
       }
     };
@@ -183,13 +183,15 @@ export function registerInvestment(kit) {
     const subject = str(ctx.body.subject, 'Subject', { min: 5, max: 140 });
     const message = str(ctx.body.message, 'Message', { min: 20, max: 5000 });
     const people = db.all('SELECT email, full_name FROM investment_waitlist WHERE updates_opt_in = 1');
-    for (const p of people) {
-      await mailer.send({
-        to: p.email,
-        subject,
-        text: `Hello ${p.full_name},\n\n${message}\n\nThis is an update about the Agro Inspo Investment Portal. It is not an offer to invest.\n`
-      });
-    }
+    // Sent one after another in the background, so a long list doesn't time out the page.
+    void (async () => {
+      for (const p of people)
+        await mailer.send({
+          to: p.email,
+          subject,
+          text: `Hello ${p.full_name},\n\n${message}\n\nThis is an update about the Agro Inspo Investment Portal. It is not an offer to invest.\n`
+        });
+    })().catch((err) => console.error('[mail] investment update', err));
     audit(ctx, 'investment.update_sent', 'investment_waitlist', '', { recipients: people.length, subject });
     return { sent: people.length };
   }, { roles: ['admin'] });

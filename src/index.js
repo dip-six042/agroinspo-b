@@ -40,7 +40,12 @@ const TYPES = {
 };
 
 async function serveStatic(req, res) {
-  const path = normalize(decodeURIComponent(new URL(req.url, 'http://local').pathname)).replace(/^(\.\.[/\\])+/, '');
+  let path = '/';
+  try {
+    path = normalize(decodeURIComponent(new URL(req.url, 'http://local').pathname)).replace(/^(\.\.[/\\])+/, '');
+  } catch {
+    // Malformed address (e.g. "/%zz"): serve the home page rather than crash.
+  }
   let file = join(DIST, path);
   if (!file.startsWith(DIST)) file = join(DIST, 'index.html');
   try {
@@ -65,6 +70,10 @@ async function serveStatic(req, res) {
 }
 
 createServer((req, res) => {
-  if (req.url.startsWith('/api/')) return api(req, res);
-  return serveStatic(req, res);
+  // One bad request must never take the whole server down.
+  Promise.resolve(req.url.startsWith('/api/') ? api(req, res) : serveStatic(req, res)).catch((err) => {
+    console.error('[http]', err);
+    if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'text/plain' });
+    res.end();
+  });
 }).listen(PORT, () => console.log(`Agro Inspo server on http://localhost:${PORT}`));
