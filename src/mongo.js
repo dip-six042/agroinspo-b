@@ -203,7 +203,7 @@ export function attachMongo(db, { client, dbName, token }) {
     async load(version) {
       tables = describeTables(raw);
       const docs = new Map();
-      for (const t of tables) docs.set(t.name, await store.collection(t.name).find().toArray());
+      await Promise.all(tables.map(async (t) => docs.set(t.name, await store.collection(t.name).find().toArray())));
       fill((t) => docs.get(t.name));
       if (version < latestVersion()) {
         db.migrate();
