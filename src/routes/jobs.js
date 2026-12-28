@@ -1,6 +1,4 @@
 // Agricultural jobs marketplace (PRD §25): listings, paid publication, review, applications, CVs.
-import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
-import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { newId, now } from '../security.js';
 import { JOB_PLANS, JOB_CATEGORIES, SCAM_PATTERNS, MAX_CV_BYTES, CV_TYPES } from '../config.js';
@@ -348,8 +346,7 @@ export function registerJobs(kit) {
     const id = newId();
     const raw = decodeURIComponent(String(ctx.req.headers['x-filename'] || `cv${CV_TYPES[ctx.contentType]}`));
     const filename = raw.replace(/[^\w.\- ()]/g, '_').slice(0, 120) || 'cv';
-    mkdirSync(cfg.uploadDir, { recursive: true });
-    writeFileSync(join(cfg.uploadDir, id), buf);
+    cfg.files.put(id, buf);
     db.run(
       'INSERT INTO files (id, owner_id, kind, filename, mime, size_bytes, sha256, storage_key, created_at) VALUES (?,?,?,?,?,?,?,?,?)',
       id, ctx.user.id, 'cv', filename, ctx.contentType, buf.length, createHash('sha256').update(buf).digest('hex'), id, now()
@@ -377,10 +374,8 @@ export function registerJobs(kit) {
           f.id, ctx.user.id
         ));
     if (!allowed) throw new HttpError(404, 'not_found', 'File not found.');
-    const path = join(cfg.uploadDir, f.storage_key);
-    if (!existsSync(path)) throw new HttpError(404, 'not_found', 'File not found.');
     if (f.owner_id !== ctx.user.id) audit(ctx, 'file.cv_downloaded', 'file', f.id, { owner: f.owner_id });
-    return { file: { buffer: readFileSync(path), mime: f.mime, filename: f.filename } };
+    return { file: { buffer: cfg.files.get(f.storage_key), mime: f.mime, filename: f.filename } };
   }, { auth: true });
 
   /* ---------- applications ---------- */

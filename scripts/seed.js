@@ -13,6 +13,11 @@ if (process.env.NODE_ENV === 'production' && !process.env.ALLOW_SEED) {
   process.exit(1);
 }
 
+if (process.env.MONGODB_URI?.trim()) {
+  console.error('This fills the local SQLite file. Remove MONGODB_URI from .env first; the sample data is copied to MongoDB on its first start.');
+  process.exit(1);
+}
+
 const PASSWORD = process.env.SEED_PASSWORD || 'agroinspo-demo-2026';
 const db = openDatabase();
 const t0 = Date.now();

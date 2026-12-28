@@ -1,6 +1,6 @@
 # Agro Inspo backend
 
-Node API for Agro Inspo. It uses Node’s built-in SQLite (`node:sqlite`) and has no packages to install.
+Node API for Agro Inspo. Its data lives in MongoDB when `MONGODB_URI` is set, and in a local SQLite file when it isn’t. Run `npm install` first.
 
 The site lives in a separate repo: [agroinspo-f](https://github.com/dip-six042/agroinspo-f).
 
@@ -64,3 +64,12 @@ Demo password for every seeded account: `agroinspo-demo-2026`.
 | `VIDEO_PROVIDER` | `dummy` until an Agora account is connected |
 
 The service plan is Starter, with a 1 GB disk mounted at `/var/data`. Start command: `npm start`. Render sets `PORT`. Demo seed data is not loaded in production. The first admin is created on startup from `ADMIN_EMAIL` and `ADMIN_PASSWORD`. If the site moves to another domain, change `APP_URL` and add the new origin to `ALLOWED_ORIGINS` (comma-separated, no trailing slashes, no spaces); otherwise sign-up and login fail with `bad_origin`.
+
+## MongoDB
+
+- **How it works.** MongoDB holds everything: one collection per table, uploads in GridFS (`uploads`). The server loads the data into memory when it starts and answers from there. Every change is written to MongoDB, in a transaction, before the reply is sent (`src/mongo.js`).
+- **First start.** With an empty MongoDB database, the server copies the SQLite file (`DATABASE_FILE`) and uploads (`UPLOAD_DIR`) into it once. The old files are left as they were.
+- **One server at a time.** The newest server to start owns the database; an older one stops saving and answers 503. Run a single instance. For the same reason, use a different `MONGODB_DB` on a laptop (the default is `agroinspo_dev`).
+- **Editing in Atlas.** Look as much as you like. Changes made by hand are only picked up after a server restart and may be overwritten before that.
+- **Limits.** The data (not the uploads) must fit in the server’s memory. Atlas’s free tier stores 512 MB, uploads included.
+- **Tests.** `npm test` uses SQLite. `npm run test:mongo` runs the same tests on a temporary MongoDB, plus restart, outage and takeover tests.

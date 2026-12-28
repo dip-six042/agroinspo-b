@@ -1,6 +1,4 @@
 // Books and digital learning products (PRD §29): upload, review, purchase, secure library access.
-import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
-import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { newId, now } from '../security.js';
 import { MAX_BOOK_BYTES, BOOK_TYPES, COVER_TYPES, COMMISSION, BOOK_REFUND_DAYS } from '../config.js';
@@ -103,8 +101,7 @@ export function registerBooks(kit) {
       if (!['draft', 'rejected'].includes(b.status)) throw bad('Files can only be changed before the book is submitted.');
       if (!sniff(ctx.rawBody, ctx.contentType)) throw bad('The file doesn’t match its type.');
       const id = newId();
-      mkdirSync(cfg.uploadDir, { recursive: true });
-      writeFileSync(join(cfg.uploadDir, id), ctx.rawBody);
+      cfg.files.put(id, ctx.rawBody);
       const filename = decodeURIComponent(String(ctx.req.headers['x-filename'] || kind)).replace(/[^\w.\- ()]/g, '_').slice(0, 120);
       db.run('INSERT INTO files (id, owner_id, kind, filename, mime, size_bytes, sha256, storage_key, created_at) VALUES (?,?,?,?,?,?,?,?,?)',
         id, ctx.user.id, lim.fileKind, filename, ctx.contentType, ctx.rawBody.length, createHash('sha256').update(ctx.rawBody).digest('hex'), id, now());
@@ -146,9 +143,8 @@ export function registerBooks(kit) {
 
   const sendFile = (fileId, inline) => {
     const f = db.get('SELECT * FROM files WHERE id = ?', fileId);
-    const path = f && join(cfg.uploadDir, f.storage_key);
-    if (!f || !existsSync(path)) throw new HttpError(404, 'not_found', 'File not found.');
-    return { file: { buffer: readFileSync(path), mime: f.mime, filename: f.filename, inline } };
+    if (!f) throw new HttpError(404, 'not_found', 'File not found.');
+    return { file: { buffer: cfg.files.get(f.storage_key), mime: f.mime, filename: f.filename, inline } };
   };
 
   route('GET', '/api/books/:id/cover', (ctx) => {

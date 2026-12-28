@@ -11,9 +11,8 @@ import {
   inFuture,
   createRateLimiter
 } from './security.js';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { diskFiles } from './files.js';
 import { createPaymentProvider } from './payments.js';
 import { createVideoProvider } from './video.js';
 import { registerPayments } from './routes/payments.js';
@@ -162,6 +161,17 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
     ipRateLimits: config.ipRateLimits ?? true,
     uploadDir: config.uploadDir || process.env.UPLOAD_DIR || fileURLToPath(new URL('../data/uploads/', import.meta.url))
   };
+  cfg.files = config.files || db.files || diskFiles(cfg.uploadDir);
+  if (db.confirmOwner) {
+    // MongoDB: before asking the payment company to do anything, save what we know and check this server is still in charge.
+    const provider = payments;
+    payments = Object.create(provider);
+    for (const name of ['initialize', 'refund', 'payout'])
+      payments[name] = async (...args) => {
+        await db.confirmOwner();
+        return provider[name](...args);
+      };
+  }
   const limit = createRateLimiter();
   const routes = [];
   const route = (method, path, handler, opts = {}) => {
@@ -543,8 +553,7 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
     if (!limit(`photo:${ctx.user.id}`, 20, 60 * 60_000)) throw new HttpError(429, 'rate_limited', 'You’ve added a lot of photos. Try again later.');
     if (!sniff(ctx.rawBody, ctx.contentType)) throw bad('That file isn’t a photo we can read. Use a JPG, PNG or WebP picture.');
     const id = newId();
-    mkdirSync(cfg.uploadDir, { recursive: true });
-    writeFileSync(join(cfg.uploadDir, id), ctx.rawBody);
+    cfg.files.put(id, ctx.rawBody);
     db.run('INSERT INTO post_photos (id, owner_id, mime, size_bytes, created_at) VALUES (?,?,?,?,?)', id, ctx.user.id, ctx.contentType, ctx.rawBody.length, now());
     return { status: 201, body: { photoId: id, imageUrl: `/api/post-photos/${id}` } };
   }, { auth: true, raw: { types: PHOTO_TYPES, maxBytes: 4 * 1024 * 1024 } });
@@ -555,9 +564,8 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
       `SELECT f.*, p.status AS post_status, u.status AS owner_status FROM post_photos f
        JOIN users u ON u.id = f.owner_id LEFT JOIN posts p ON p.id = f.post_id WHERE f.id = ?`, ctx.params.id);
     const mine = f && ctx.user && (ctx.user.id === f.owner_id || ctx.user.role === 'admin');
-    const path = f && join(cfg.uploadDir, f.id);
-    if (!f || !(mine || (f.post_status === 'published' && f.owner_status === 'active')) || !existsSync(path)) throw new HttpError(404, 'not_found', 'Not found.');
-    return { file: { buffer: readFileSync(path), mime: f.mime, filename: `photo.${f.mime.split('/')[1]}`, inline: true } };
+    if (!f || !(mine || (f.post_status === 'published' && f.owner_status === 'active'))) throw new HttpError(404, 'not_found', 'Not found.');
+    return { file: { buffer: cfg.files.get(f.id), mime: f.mime, filename: `photo.${f.mime.split('/')[1]}`, inline: true } };
   });
 
   route('DELETE', '/api/posts/:id', (ctx) => {
@@ -1080,7 +1088,26 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
       res.end(JSON.stringify(body));
     };
 
+    const NOT_SAVED = { error: { code: 'not_saved', message: 'We couldn’t save that just now. Wait a moment and try again.' } };
+    /** With MongoDB, nothing is reported as done until it is stored there. */
+    const saved = async () => {
+      if (!db.flush) return true;
+      let timer;
+      try {
+        // Nobody waits longer than 15 seconds; the save itself keeps being retried.
+        const tooLong = new Promise((_, fail) => (timer = setTimeout(() => fail(new Error('timeout')), 15_000)));
+        await Promise.race([db.flush(), tooLong]);
+        return true;
+      } catch (err) {
+        console.error('[mongo] Save failed:', err.name, err.code ?? '');
+        return req.method === 'GET' && !err.fenced; // reading still works while MongoDB is briefly away
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
     try {
+      if (db.fenced) return send(503, NOT_SAVED);
       url = new URL(req.url, 'http://local');
       ctx.query = url.searchParams;
       const match = routes.find((r) => r.method === req.method && r.re.test(url.pathname));
@@ -1129,6 +1156,14 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
         throw new HttpError(403, 'forbidden', 'You don’t have permission to do that.');
 
       const out = await match.handler(ctx);
+      if (!(await saved())) {
+        cookies.length = 0;
+        return send(503, NOT_SAVED);
+      }
+      if (out && out.file) {
+        out.file.buffer = await out.file.buffer;
+        if (!out.file.buffer) throw new HttpError(404, 'not_found', 'File not found.');
+      }
       if (out && out.html !== undefined) {
         res.writeHead(out.status || 200, {
           'Content-Type': 'text/html; charset=utf-8',
@@ -1152,6 +1187,7 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
       if (out && typeof out.status === 'number' && 'body' in out) send(out.status, out.body);
       else send(200, out ?? { ok: true });
     } catch (err) {
+      await saved(); // e.g. failed log-in counters
       if (err instanceof URIError) send(400, { error: { code: 'invalid_input', message: 'That address or file name isn’t valid.' } });
       else if (err instanceof HttpError) send(err.status, { error: { code: err.code, message: err.message } });
       else {
@@ -1162,6 +1198,7 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
   };
   /** Scheduled work (reminders, expiries). index.js calls this every minute. */
   handle.tick = async () => {
+    if (db.fenced) return;
     for (const t of kit.ticks) {
       try {
         await t();
@@ -1169,6 +1206,7 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
         console.error('[tick]', err);
       }
     }
+    await db.flush?.().catch((err) => console.error('[mongo] Save failed:', err.name, err.code ?? ''));
   };
   handle.kit = kit;
   return handle;
