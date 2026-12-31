@@ -28,6 +28,7 @@ import { registerBusiness } from './routes/business.js';
 import { registerAds } from './routes/ads.js';
 import { registerSponsorships } from './routes/sponsorships.js';
 import { registerTeam } from './routes/team.js';
+import { registerInstitute, phoneOf } from './routes/institute.js';
 import { createLedger } from './ledger.js';
 import { COUNTRIES, countryFromPlace } from './places.js';
 
@@ -111,6 +112,7 @@ function meView(u) {
     title: u.title,
     location: u.location,
     country: u.country || '',
+    phone: u.phone,
     bio: u.bio,
     avatarUrl: u.avatar_url,
     interests: parseJson(u.interests, []),
@@ -258,6 +260,8 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
     ).map((r) => ({
       id: r.id,
       topic: r.topic,
+      title: r.title,
+      section: r.section,
       body: r.body,
       imageUrl: r.image_url,
       isSponsored: !!r.is_sponsored,
@@ -445,9 +449,10 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
     const onboarded = b.completeOnboarding === true ? 1 : u.onboarded;
     if (b.completeOnboarding === true && next.interests.length === 0)
       throw bad('Pick at least one interest so we can tailor your feed.');
+    const phone = b.phone !== undefined ? phoneOf(b.phone, bad) : u.phone;
     db.run(
-      `UPDATE users SET name=?, title=?, location=?, country=?, bio=?, interests=?, goals=?, privacy=?, notif_prefs=?, onboarded=?, updated_at=? WHERE id=?`,
-      next.name, next.title, next.location, next.country, next.bio, JSON.stringify(next.interests), JSON.stringify(next.goals),
+      `UPDATE users SET phone=?, name=?, title=?, location=?, country=?, bio=?, interests=?, goals=?, privacy=?, notif_prefs=?, onboarded=?, updated_at=? WHERE id=?`,
+      phone, next.name, next.title, next.location, next.country, next.bio, JSON.stringify(next.interests), JSON.stringify(next.goals),
       JSON.stringify(next.privacy), JSON.stringify(next.notif), onboarded, now(), u.id
     );
     if (b.completeOnboarding === true && !u.onboarded) {
@@ -493,7 +498,7 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
      ========================================================= */
   route('GET', '/api/posts', (ctx) => {
     const q = ctx.query;
-    const where = [];
+    const where = ["p.kind != 'question'"]; // questions live in the forum
     const params = {};
     if (q.get('topic')) {
       where.push('p.topic = :topic');
@@ -602,7 +607,10 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
     getPostOr404(ctx.params.id);
     const viewer = ctx.user?.id ?? '';
     const rows = db.all(
-      `SELECT c.*, u.name AS author_name, u.role AS author_role, u.title AS author_title, u.avatar_url AS author_avatar
+      `SELECT c.*, u.name AS author_name, u.role AS author_role, u.title AS author_title, u.avatar_url AS author_avatar,
+         (SELECT COUNT(*) FROM comment_likes l WHERE l.comment_id = c.id) AS helpful_count,
+         EXISTS (SELECT 1 FROM comment_likes l WHERE l.comment_id = c.id AND l.user_id = :viewer) AS helpful,
+         EXISTS (SELECT 1 FROM people f WHERE f.user_id = c.author_id AND f.kind = 'facilitator' AND f.visible = 1) AS facilitator
        FROM comments c JOIN users u ON u.id = c.author_id
        WHERE c.post_id = :post AND c.status = 'published' AND u.status = 'active'
          AND c.author_id NOT IN (SELECT target_user_id FROM user_blocks WHERE user_id = :viewer)
@@ -611,7 +619,10 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
       { post: ctx.params.id, viewer }
     );
     return {
-      comments: rows.map((r) => ({ id: r.id, parentId: r.parent_id, body: r.body, createdAt: r.created_at, author: authorOf(r) }))
+      comments: rows.map((r) => ({
+        id: r.id, parentId: r.parent_id, body: r.body, createdAt: r.created_at, author: authorOf(r),
+        helpfulCount: r.helpful_count, helpful: !!r.helpful, fromFacilitator: !!r.facilitator
+      }))
     };
   });
 
@@ -634,7 +645,7 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
       'INSERT INTO comments (id, post_id, author_id, parent_id, body, created_at) VALUES (?,?,?,?,?,?)',
       id, p.id, ctx.user.id, parent?.id ?? null, body, now()
     );
-    if (p.author_id !== ctx.user.id) notify(p.author_id, 'comment', `${ctx.user.name} commented on your post`, body.slice(0, 140), `post:${p.id}`);
+    if (p.author_id !== ctx.user.id) notify(p.author_id, 'comment', p.kind === 'question' ? `${ctx.user.name} replied to your question` : `${ctx.user.name} commented on your post`, body.slice(0, 140), `post:${p.id}`);
     if (parent && parent.author_id !== ctx.user.id && parent.author_id !== p.author_id)
       notify(parent.author_id, 'reply', `${ctx.user.name} replied to your comment`, body.slice(0, 140), `post:${p.id}`);
     const r = db.get(
@@ -868,7 +879,7 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
     const rows = db.all(
       `SELECT r.*, ru.name AS reporter_name,
          CASE r.target_type
-           WHEN 'post' THEN (SELECT body FROM posts WHERE id = r.target_id)
+           WHEN 'post' THEN (SELECT CASE WHEN title != '' THEN title || char(10) || body ELSE body END FROM posts WHERE id = r.target_id)
            WHEN 'comment' THEN (SELECT body FROM comments WHERE id = r.target_id)
            WHEN 'job' THEN (SELECT title || ' — ' || description FROM jobs WHERE id = r.target_id)
            WHEN 'event' THEN (SELECT title || ' — ' || description FROM events WHERE id = r.target_id)
@@ -883,7 +894,8 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
            WHEN 'event' THEN (SELECT host_id FROM events WHERE id = r.target_id)
            WHEN 'ad' THEN (SELECT business_id FROM ad_campaigns WHERE id = r.target_id)
            WHEN 'listing' THEN (SELECT business_id FROM business_listings WHERE id = r.target_id)
-           ELSE r.target_id END AS target_owner_id
+           ELSE r.target_id END AS target_owner_id,
+         CASE r.target_type WHEN 'post' THEN r.target_id WHEN 'comment' THEN (SELECT post_id FROM comments WHERE id = r.target_id) END AS question_id
        FROM reports r JOIN users ru ON ru.id = r.reporter_id
        WHERE r.status = ? ORDER BY r.created_at ASC LIMIT 200`,
       status
@@ -893,7 +905,7 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
         id: r.id, targetType: r.target_type, targetId: r.target_id, reason: r.reason, details: r.details,
         status: r.status, action: r.action, note: r.resolution_note, createdAt: r.created_at, resolvedAt: r.resolved_at,
         reporter: { id: r.reporter_id, name: r.reporter_name },
-        targetPreview: String(r.target_preview || '').slice(0, 300), targetImageUrl: r.target_image || '', targetOwnerId: r.target_owner_id
+        targetPreview: String(r.target_preview || '').slice(0, 300), targetImageUrl: r.target_image || '', targetOwnerId: r.target_owner_id, questionId: r.question_id
       }))
     };
   }, { roles: ['admin'] });
@@ -995,7 +1007,7 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
 
   /* ----- Phase 2+: modules share the same router, validation, auth and audit ----- */
   const kit = {
-    db, mailer, cfg, route, audit, notify, limit, payments, video, HttpError, bad, str, oneOf, listOf, parseJson,
+    db, mailer, cfg, route, audit, notify, limit, payments, video, HttpError, bad, str, oneOf, listOf, parseJson, loadPosts,
     requireActive, requireVerified, fulfil: {}, ticks: [], onEventCancelled: [], ledger: createLedger(db)
   };
   registerPayments(kit);
@@ -1011,6 +1023,7 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
   registerBusiness(kit);
   registerAds(kit);
   registerSponsorships(kit);
+  registerInstitute(kit);
 
   route('GET', '/api/health', () => ({ ok: true }));
 
@@ -1179,7 +1192,7 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
           'Content-Length': out.file.buffer.length,
           'Content-Disposition': `${out.file.inline ? 'inline' : 'attachment'}; filename="${out.file.filename.replace(/[^\w.\- ]/g, '_')}"`,
           'Content-Security-Policy': "default-src 'none'; sandbox",
-          'Cache-Control': 'private, no-store',
+          'Cache-Control': out.file.cache ? 'public, max-age=31536000, immutable' : 'private, no-store',
           'X-Content-Type-Options': 'nosniff'
         });
         return res.end(out.file.buffer);

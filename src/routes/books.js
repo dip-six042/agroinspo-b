@@ -27,7 +27,7 @@ export function registerBooks(kit) {
     user.role === 'specialist' || user.role === 'admin' || !!db.get('SELECT 1 FROM creator_topics WHERE user_id = ? AND revoked_at IS NULL', user.id);
 
   const SELECT_BOOK = `
-    SELECT b.*, u.name AS author_name, u.title AS author_title,
+    SELECT b.*, u.name AS author_name, u.role AS author_role, u.title AS author_title,
       (SELECT COUNT(*) FROM book_purchases p WHERE p.book_id = b.id AND p.status = 'paid') AS sales,
       EXISTS (SELECT 1 FROM book_purchases p WHERE p.book_id = b.id AND p.buyer_id = :viewer AND p.status = 'paid') AS owned
     FROM books b JOIN users u ON u.id = b.author_id`;
@@ -36,6 +36,7 @@ export function registerBooks(kit) {
     const mine = viewer && (viewer.id === b.author_id || viewer.role === 'admin');
     return {
       id: b.id, title: b.title, subtitle: b.subtitle, description: b.description, topic: b.topic, language: b.language, pages: b.pages,
+      chapters: b.chapters.split('\n').map((c) => c.trim()).filter(Boolean),
       priceNgn: b.price_ngn, status: b.status, publishedAt: b.published_at,
       author: { id: b.author_id, name: b.author_name, title: b.author_title },
       hasCover: !!b.cover_file_id, hasSample: !!b.sample_file_id, owned: !!b.owned,
@@ -64,6 +65,7 @@ export function registerBooks(kit) {
       topic: oneOf(b.topic, TOPICS, 'Topic'),
       language: str(b.language || 'English', 'Language', { max: 40 }),
       pages: b.pages ? Number(b.pages) : null,
+      chapters: str(b.chapters, 'Chapters', { max: 3000 }),
       price: Number(b.priceNgn)
     };
     if (d.pages !== null && (!Number.isInteger(d.pages) || d.pages < 1 || d.pages > 5000)) throw bad('Pages must be a whole number.');
@@ -78,18 +80,18 @@ export function registerBooks(kit) {
     const d = parseBook(ctx.body);
     const id = newId();
     db.run(
-      'INSERT INTO books (id, author_id, title, subtitle, description, topic, language, pages, price_ngn, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
-      id, ctx.user.id, d.title, d.subtitle, d.description, d.topic, d.language, d.pages, d.price, now(), now()
+      'INSERT INTO books (id, author_id, title, subtitle, description, topic, language, pages, chapters, price_ngn, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+      id, ctx.user.id, d.title, d.subtitle, d.description, d.topic, d.language, d.pages, d.chapters, d.price, now(), now()
     );
     return { status: 201, body: { book: view(getBook(id, ctx.user), ctx.user) } };
   }, { auth: true });
 
   route('PATCH', '/api/books/:id', (ctx) => {
     const b = ownBook(ctx, ctx.params.id);
-    if (!['draft', 'rejected'].includes(b.status)) throw bad('Published books can’t be edited here. Contact support to change a live book.');
+    if (ctx.user.role !== 'admin' && !['draft', 'rejected'].includes(b.status)) throw bad('Published books can’t be edited here. Contact support to change a live book.');
     const d = parseBook(ctx.body);
-    db.run('UPDATE books SET title=?, subtitle=?, description=?, topic=?, language=?, pages=?, price_ngn=?, updated_at=? WHERE id=?',
-      d.title, d.subtitle, d.description, d.topic, d.language, d.pages, d.price, now(), b.id);
+    db.run('UPDATE books SET title=?, subtitle=?, description=?, topic=?, language=?, pages=?, chapters=?, price_ngn=?, updated_at=? WHERE id=?',
+      d.title, d.subtitle, d.description, d.topic, d.language, d.pages, d.chapters, d.price, now(), b.id);
     return { book: view(getBook(b.id, ctx.user), ctx.user) };
   }, { auth: true });
 
@@ -98,7 +100,7 @@ export function registerBooks(kit) {
     route('POST', `/api/books/:id/files/${kind}`, (ctx) => {
       requireActive(ctx);
       const b = ownBook(ctx, ctx.params.id);
-      if (!['draft', 'rejected'].includes(b.status)) throw bad('Files can only be changed before the book is submitted.');
+      if (ctx.user.role !== 'admin' && !['draft', 'rejected'].includes(b.status)) throw bad('Files can only be changed before the book is submitted.');
       if (!sniff(ctx.rawBody, ctx.contentType)) throw bad('The file doesn’t match its type.');
       const id = newId();
       cfg.files.put(id, ctx.rawBody);
@@ -171,8 +173,9 @@ export function registerBooks(kit) {
   }, { auth: true });
 
   route('POST', '/api/books/:id/buy', async (ctx) => {
-    requireVerified(ctx);
+    requireActive(ctx);
     const b = getBook(ctx.params.id, ctx.user);
+    if (b.author_role !== 'admin') requireVerified(ctx);
     if (b.status !== 'published') throw bad('This book isn’t on sale.');
     if (b.author_id === ctx.user.id) throw bad('You’re the author of this book.');
     if (b.owned) throw new HttpError(409, 'already_owned', 'This book is already in your library.');
@@ -190,6 +193,11 @@ export function registerBooks(kit) {
     const p = db.get('SELECT p.*, b.author_id, b.title FROM book_purchases p JOIN books b ON b.id = p.book_id WHERE p.id = ?', payment.subject_id);
     if (!p || p.status !== 'pending') return;
     db.run("UPDATE book_purchases SET status = 'paid', paid_at = ? WHERE id = ?", now(), p.id);
+    kit.bookBought(payment.user_id, p.title);
+    if (db.get('SELECT role FROM users WHERE id = ?', p.author_id).role === 'admin') {
+      ledger.recordPlatformIncome({ purpose: 'book_purchase', sourceId: p.id, payment }); // the institute's own book
+      return;
+    }
     ledger.recordSale({ sellerId: p.author_id, purpose: 'book_purchase', sourceId: p.id, payment, availableFrom: now() });
     notify(p.author_id, 'sale', 'You sold a book', p.title, 'books:mine');
   };

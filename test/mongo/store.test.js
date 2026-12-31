@@ -186,12 +186,15 @@ test('data saved by an older version is upgraded; data from a newer version is r
   const id = addUser(db);
   await db.close();
   const s = client.db(dbName);
-  await s.collection('schema_migrations').deleteOne({ _id: 8 }); // pretend 008 (post photos) had not run
-  await s.collection('post_photos').drop().catch(() => {});
+  // As it was before 008 (post photos) and 009 (the institute).
+  await s.collection('schema_migrations').deleteMany({ _id: { $gte: 8 } });
+  for (const t of ['post_photos', 'site_images', 'people', 'articles', 'comment_likes', 'contact_messages']) await s.collection(t).drop().catch(() => {});
+  await s.collection('users').updateMany({}, { $unset: { phone: '' } });
   db = await openMongo({ uri: mongo.uri, dbName });
   assert.ok(db.get('SELECT 1 FROM users WHERE id = ?', id));
   assert.equal(db.get('SELECT COUNT(*) AS n FROM post_photos').n, 0);
-  assert.equal(await s.collection('schema_migrations').countDocuments({ _id: 8 }), 1);
+  assert.equal(await s.collection('schema_migrations').countDocuments({ _id: { $in: [8, 9] } }), 2);
+  assert.equal((await s.collection('users').findOne({ email: `${id}@test.ng` })).phone, '');
   await db.close();
   await s.collection('schema_migrations').insertOne({ _id: 999, version: 999, applied_at: now() });
   await assert.rejects(openMongo({ uri: mongo.uri, dbName }), /newer version/);

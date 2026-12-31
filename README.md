@@ -30,6 +30,12 @@ Demo password for every seeded account: `agroinspo-demo-2026`.
 | `sahel@agroinspo.test` | Business waiting for verification |
 | `kemi@agroinspo.test` | Sales staff |
 
+## See the institute site with sample content
+
+`npm run demo` starts the API with sample webinars, articles, e-books and members in `data/demo`. It never reads `.env`, so it can't touch MongoDB, send email or take money. Add `-- --fresh` to start again. Then run `npm run demo` in the frontend folder.
+
+The institute's own routes are in `src/routes/institute.js`; its tables are in `migrations/009_institute.sql`. The API before the institute is kept at the git tag `before-institute`.
+
 ## Scripts
 
 | Command | What it does |

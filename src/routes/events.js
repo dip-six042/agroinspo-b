@@ -1,5 +1,6 @@
 // Live events, registration, tickets, the live room (chat & Q&A), replays and reminders (PRD §24).
 import { newId, now } from '../security.js';
+import { nigeriaTime } from './institute.js';
 
 const HOST_ROLES = ['specialist', 'business', 'admin'];
 const HOUR = 3600 * 1000;
@@ -48,7 +49,7 @@ export function registerEvents(kit) {
 
   function getEvent(id, viewer) {
     const e = db.get(`${SELECT_EVENT} WHERE e.id = :id`, { id, viewer: viewer?.id ?? '' });
-    if (!e) throw new HttpError(404, 'not_found', 'This event could not be found.');
+    if (!e || (!e.published && e.host_id !== viewer?.id && viewer?.role !== 'admin')) throw new HttpError(404, 'not_found', 'This event could not be found.');
     return e;
   }
   function ownEvent(ctx, id) {
@@ -88,7 +89,7 @@ export function registerEvents(kit) {
   /* ---------- browse ---------- */
   route('GET', '/api/events', (ctx) => {
     const when = oneOf(ctx.query.get('when') || 'upcoming', ['upcoming', 'past', 'replays', 'mine', 'hosting'], 'View');
-    const where = [];
+    const where = ['e.institute = 0']; // the institute's own webinars are listed by institute.js
     const params = { viewer: ctx.user?.id ?? '' };
     // An event whose host never opened the room drops off the list once its time has passed.
     if (when === 'upcoming') where.push("(e.status = 'live' OR (e.status = 'scheduled' AND datetime(e.starts_at, '+' || e.duration_min || ' minutes') > datetime('now')))");
@@ -267,8 +268,18 @@ export function registerEvents(kit) {
   }, { auth: true });
 
   fulfil.event_ticket = (payment) => {
-    db.run("UPDATE event_registrations SET status='registered' WHERE event_id=? AND user_id=?", payment.subject_id, payment.user_id);
-    const e = db.get('SELECT title, host_id, starts_at, duration_min FROM events WHERE id = ?', payment.subject_id);
+    // The ticket belongs to the payment that opened it, so refunding a second, accidental payment leaves the seat alone.
+    db.run(
+      `INSERT INTO event_registrations (event_id, user_id, status, payment_id, created_at) VALUES (?,?, 'registered', ?, ?)
+       ON CONFLICT(event_id, user_id) DO UPDATE SET status='registered', payment_id=excluded.payment_id WHERE status != 'registered'`,
+      payment.subject_id, payment.user_id, payment.id, now()
+    );
+    const e = db.get('SELECT title, host_id, institute, starts_at, duration_min FROM events WHERE id = ?', payment.subject_id);
+    if (e?.institute) {
+      kit.ledger.recordPlatformIncome({ purpose: 'event_ticket', sourceId: payment.subject_id, payment });
+      kit.ticketConfirmed({ eventId: payment.subject_id, userId: payment.user_id });
+      return;
+    }
     // Host earns the ticket price less commission, available a few days after the event ends.
     if (e) kit.ledger.recordSale({ sellerId: e.host_id, purpose: 'event_ticket', sourceId: payment.subject_id, payment,
       availableFrom: new Date(new Date(e.starts_at).getTime() + e.duration_min * 60000).toISOString() });
@@ -280,7 +291,7 @@ export function registerEvents(kit) {
       db.run("UPDATE event_registrations SET status = 'cancelled' WHERE event_id = ? AND user_id = ? AND payment_id = ?", payment.subject_id, payment.user_id, payment.id);
   };
   fulfil['event_ticket:failed'] = (payment) => {
-    db.run("DELETE FROM event_registrations WHERE event_id=? AND user_id=? AND status='pending_payment'", payment.subject_id, payment.user_id);
+    db.run("DELETE FROM event_registrations WHERE event_id=? AND user_id=? AND status='pending_payment' AND payment_id=?", payment.subject_id, payment.user_id, payment.id);
   };
 
   route('POST', '/api/events/:id/unregister', (ctx) => {
@@ -350,7 +361,7 @@ export function registerEvents(kit) {
   kit.ticks.push(async () => {
     db.run("UPDATE events SET status = 'ended', ended_at = ?, updated_at = ? WHERE status = 'live' AND datetime(starts_at, '+' || duration_min || ' minutes', '+2 hours') < datetime('now')", now(), now());
     const soon = db.all(
-      `SELECT r.event_id, r.user_id, r.reminded_24h, r.reminded_1h, e.title, e.starts_at, u.email, u.name, u.notif_prefs
+      `SELECT r.event_id, r.user_id, r.reminded_24h, r.reminded_1h, e.title, e.starts_at, e.institute, u.email, u.name, u.notif_prefs
        FROM event_registrations r JOIN events e ON e.id = r.event_id JOIN users u ON u.id = r.user_id
        WHERE r.status = 'registered' AND e.status = 'scheduled' AND e.starts_at > ? AND e.starts_at <= ?
          AND (r.reminded_24h = 0 OR r.reminded_1h = 0)`,
@@ -361,11 +372,23 @@ export function registerEvents(kit) {
       if (within1h && !r.reminded_1h) {
         db.run('UPDATE event_registrations SET reminded_1h = 1, reminded_24h = 1 WHERE event_id = ? AND user_id = ?', r.event_id, r.user_id);
         notify(r.user_id, 'event_reminder', 'Starting within the hour', r.title, `event:${r.event_id}`);
+        if (r.institute)
+          await mailer.send({
+            to: r.email,
+            subject: `Starting soon: ${r.title}`,
+            text: `Hi ${r.name},\n\n“${r.title}” starts within the hour.\n\nOpen your ticket and press “Join the webinar”:\n${cfg.appUrl}/webinars/${r.event_id}/ticket`
+          });
       } else if (!within1h && !r.reminded_24h) {
         db.run('UPDATE event_registrations SET reminded_24h = 1 WHERE event_id = ? AND user_id = ?', r.event_id, r.user_id);
-        notify(r.user_id, 'event_reminder', 'Tomorrow: ' + r.title, `Starts ${new Date(r.starts_at).toUTCString().slice(0, 22)} UTC.`, `event:${r.event_id}`);
+        notify(r.user_id, 'event_reminder', 'Tomorrow: ' + r.title, r.institute ? nigeriaTime(r.starts_at) : `Starts ${new Date(r.starts_at).toUTCString().slice(0, 22)} UTC.`, `event:${r.event_id}`);
         const prefs = JSON.parse(r.notif_prefs || '{}');
-        if (prefs.email !== false)
+        if (r.institute)
+          await mailer.send({
+            to: r.email,
+            subject: `Tomorrow: ${r.title}`,
+            text: `Hi ${r.name},\n\n“${r.title}” is on ${nigeriaTime(r.starts_at)}.\n\nYour ticket has the joining button:\n${cfg.appUrl}/webinars/${r.event_id}/ticket`
+          });
+        else if (prefs.email !== false)
           await mailer.send({
             to: r.email,
             subject: `Reminder: ${r.title}`,

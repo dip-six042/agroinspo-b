@@ -228,7 +228,7 @@ export function attachMongo(db, { client, dbName, token }) {
           raw.exec('DELETE FROM _dirty');
           markAll();
           const missing = [];
-          for (const { id } of old.all('SELECT storage_key AS id FROM files UNION SELECT id FROM post_photos')) {
+          for (const { id } of old.all('SELECT storage_key AS id FROM files UNION SELECT id FROM post_photos UNION SELECT id FROM site_images')) {
             const buf = disk.get(id); // one at a time, so large books don't fill the memory
             if (buf) await uploadFile(id, buf);
             else missing.push(id);
