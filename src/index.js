@@ -9,6 +9,8 @@ import { openDatabase } from './db.js';
 import { createMailer } from './mailer.js';
 import { createApp } from './app.js';
 import { upsertAdmin } from './admin.js';
+import { diskFiles } from './files.js';
+import { addStarterArticles } from './starter.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 // The built site (frontend/dist). Set STATIC_DIR when it's deployed elsewhere, or empty to serve the API only.
@@ -39,6 +41,8 @@ if (process.env.ADMIN_EMAIL) {
     console.error(`Admin not created: ${e.message}`);
   }
 }
+// The institute's first articles, added once. After that they belong to the admin.
+addStarterArticles(db, db.files || diskFiles(uploadDir));
 const api = createApp({ db, mailer: createMailer(db) });
 
 // Reminders, listing expiry and other scheduled work.

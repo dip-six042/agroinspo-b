@@ -6,6 +6,8 @@ import { openDatabase } from '../src/db.js';
 import { createMailer } from '../src/mailer.js';
 import { createApp } from '../src/app.js';
 import { hashPassword, newId, now } from '../src/security.js';
+import { ARTICLE_TOPICS } from '../src/routes/institute.js';
+import { addStarterArticles, starterArticles } from '../src/starter.js';
 
 const MEET = 'https://meet.google.com/abc-defg-hij';
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
@@ -281,4 +283,72 @@ test('contact, site details, home page and admin pages', async () => {
     assert.equal((await m(method, path)).http, 403, path);
     assert.equal((await v(method, path)).http, 401, path);
   }
+});
+
+test('experts: apply, get approved, suggest a class, see their own classes', async () => {
+  const c = client();
+  const signup = await c('POST', '/api/auth/signup', { name: 'Ada Vet', email: 'ada@test.ng', password: 'correct-horse-9', role: 'specialist', acceptTerms: true });
+  const form = { specialty: 'Poultry health', bio: 'I am a vet and I have looked after layers in Ogun for nine years.', location: 'Ogun State', proof: 'My vet licence number is 1234, call Dr Bello.', phone: '0803 555 1111' };
+  assert.equal((await c('PUT', '/api/me/expert', form)).http, 403, 'the email must be confirmed first');
+  await c('POST', '/api/auth/verify-email', { token: signup.devVerifyLink.split('verify=')[1] });
+  assert.equal((await c('PUT', '/api/me/expert', { ...form, phone: '' })).http, 400);
+  const someoneElses = (await admin('POST', '/api/admin/images', PNG, 'image/png')).imageId;
+  assert.equal((await c('PUT', '/api/me/expert', { ...form, photoId: someoneElses })).http, 400, 'only their own photo');
+  const { imageId } = await c('POST', '/api/me/expert/photo', PNG, 'image/png');
+  assert.equal((await c('PUT', '/api/me/expert', { ...form, photoId: imageId })).application.status, 'waiting');
+  assert.ok(!(await c('GET', '/api/people')).raw.includes('Ada Vet'), 'not public before approval');
+  assert.equal((await c('POST', '/api/me/expert/ideas', { title: 'Vaccines made simple', details: 'Which ones, when to give them and what they cost.' })).http, 403);
+  for (const [m, p] of [['GET', '/api/admin/experts'], ['POST', `/api/admin/experts/${signup.user.id}/decide`]]) assert.equal((await c(m, p, m === 'POST' ? { approve: true } : undefined)).http, 403, 'nobody approves themselves');
+
+  let [a] = (await admin('GET', '/api/admin/experts')).applications.filter((x) => x.name === 'Ada Vet');
+  assert.equal(a.proof, form.proof);
+  await new Promise((r) => setTimeout(r, 5));
+  await c('PUT', '/api/me/expert', { ...form, photoId: imageId, specialty: 'Vaccines' });
+  assert.equal((await admin('POST', `/api/admin/experts/${a.userId}/decide`, { approve: true, sentAt: a.sentAt })).http, 409, 'changed since the admin read it');
+  [a] = (await admin('GET', '/api/admin/experts')).applications.filter((x) => x.name === 'Ada Vet');
+  assert.equal((await admin('POST', `/api/admin/experts/${a.userId}/decide`, { approve: false, sentAt: a.sentAt })).http, 400, 'a no needs a reason');
+  assert.equal((await admin('POST', `/api/admin/experts/${a.userId}/decide`, { approve: true, sentAt: a.sentAt })).http, 200);
+  const people = await client()('GET', '/api/people');
+  const me = people.people.find((p) => p.name === 'Ada Vet');
+  assert.deepEqual([me.specialty, me.checked], ['Vaccines', true]);
+  assert.ok(!people.raw.includes('1234') && !people.raw.includes('0803 555'), 'proof and phone stay private');
+
+  // A later change waits for the admin while the approved profile stays up.
+  await c('PUT', '/api/me/expert', { ...form, photoId: imageId, specialty: 'Miracle cures' });
+  assert.equal((await client()('GET', `/api/people/${me.id}`)).person.specialty, 'Vaccines');
+  [a] = (await admin('GET', '/api/admin/experts')).applications.filter((x) => x.name === 'Ada Vet');
+  await admin('POST', `/api/admin/experts/${a.userId}/decide`, { approve: false, note: 'We can’t promise cures.', sentAt: a.sentAt });
+  const after = await c('GET', '/api/me/expert');
+  assert.deepEqual([after.application.status, after.application.note, after.profile.specialty], ['declined', 'We can’t promise cures.', 'Vaccines']);
+
+  assert.equal((await c('POST', '/api/me/expert/ideas', { title: 'Vaccines made simple', details: 'Which ones, when to give them and what they cost.' })).ideas.length, 1);
+  const [idea] = (await admin('GET', '/api/admin/experts')).ideas;
+  assert.equal(idea.personId, me.id);
+  await admin('POST', `/api/admin/ideas/${idea.id}/decide`, { accept: true });
+  assert.equal((await c('GET', '/api/me/expert')).ideas[0].status, 'accepted');
+
+  const w = await webinar({ facilitatorId: me.id, facilitatorFeeNgn: 20000, joinUrl: MEET });
+  const learner = await member();
+  const mine = await c('GET', '/api/me/expert');
+  assert.deepEqual([mine.classes[0].id, mine.classes[0].feeNgn, mine.classes[0].joinUrl], [w.id, 20000, MEET]);
+  assert.equal((await learner('GET', '/api/me/expert')).classes.length, 0, 'other members see nothing of it');
+  assert.ok(!(await learner('GET', `/api/webinars/${w.id}`)).raw.includes(MEET));
+  assert.equal((await admin('GET', '/api/admin/members?q=ada')).members[0].type, 'Expert');
+});
+
+test('starter articles are added once and obey the same rules as any other', async () => {
+  const list = starterArticles();
+  assert.ok(list.length >= 8);
+  for (const a of list) {
+    assert.ok(ARTICLE_TOPICS.includes(a.topic), a.slug);
+    assert.ok(a.title.length <= 140 && a.summary.length >= 10 && a.summary.length <= 300 && a.body.length > 2000 && a.body.length < 40_000, a.slug);
+  }
+  const files = new Map();
+  assert.equal(addStarterArticles(db, { put: (id, b) => files.set(id, b) }), list.length);
+  assert.equal(files.size, list.length);
+  const { articles } = await client()('GET', '/api/articles');
+  const first = articles.find((a) => a.slug === list[0].slug);
+  await admin('DELETE', `/api/admin/articles/${first.id}`);
+  assert.equal(addStarterArticles(db, { put() {} }), 0);
+  assert.equal((await client()('GET', `/api/articles/${first.slug}`)).http, 404, 'a deleted one stays deleted');
 });

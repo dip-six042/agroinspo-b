@@ -26,7 +26,10 @@ async function fill() {
   const { createMailer } = await import('../src/mailer.js');
   const { createApp } = await import('../src/app.js');
   const { hashPassword, newId } = await import('../src/security.js');
+  const { addStarterArticles } = await import('../src/starter.js');
+  const { diskFiles } = await import('../src/files.js');
   const db = openDatabase(file);
+  const files = diskFiles(process.env.UPLOAD_DIR);
   // Everything goes through the real API, so the samples obey the same rules as real content.
   const server = createServer(createApp({ db, mailer: createMailer(db, { log: false }), config: { ipRateLimits: false, exposeDevLinks: true } }));
   await new Promise((r) => server.listen(0, r));
@@ -47,10 +50,10 @@ async function fill() {
   const admin = client();
   await admin('POST', '/auth/login', { email: 'admin@agroinspo.test', password: PASSWORD() });
   const members = {};
-  for (const [i, name] of ['Amina Bello', 'Chidi Okafor', 'Bola Tijani', 'Musa Ibrahim', 'Efe Akpan', 'Ngozi Eze', 'Sample Facilitator'].entries()) {
+  for (const [i, name] of ['Amina Bello', 'Chidi Okafor', 'Bola Tijani', 'Musa Ibrahim', 'Efe Akpan', 'Ngozi Eze', 'Sample Expert', 'Waiting Expert'].entries()) {
     const c = client();
     const key = name.split(' ')[0].toLowerCase();
-    const r = await c('POST', '/auth/signup', { name, email: `${key}@agroinspo.test`, password: PASSWORD(), role: 'farmer', acceptTerms: true });
+    const r = await c('POST', '/auth/signup', { name, email: `${key}@agroinspo.test`, password: PASSWORD(), role: name.endsWith('Expert') ? 'specialist' : 'farmer', acceptTerms: true });
     db.run('UPDATE users SET email_verified = 1, created_at = ? WHERE id = ?', iso(-(40 - i * 5) * DAY), r.user.id);
     members[key] = c;
   }
@@ -58,8 +61,12 @@ async function fill() {
 
   const people = [];
   for (const [i, specialty] of ['Layers and egg production', 'Broilers and marketing', 'Poultry health'].entries())
-    people.push((await admin('POST', '/admin/people', { kind: 'facilitator', name: 'Facilitator name', specialty, bio: 'Sample text. Their farm, how many birds they keep, their years of experience and what they teach go here.', location: 'State', accountEmail: i ? '' : 'sample@agroinspo.test', checked: true, visible: true, position: i })).person.id);
+    people.push((await admin('POST', '/admin/people', { kind: 'facilitator', name: 'Expert name', specialty, bio: 'Sample text. Their farm, how many birds they keep, their years of experience and what they teach go here.', location: 'State', accountEmail: i ? '' : 'sample@agroinspo.test', checked: true, visible: true, position: i })).person.id);
   for (const [i, specialty] of ['Founder', 'Webinars', 'Member support'].entries()) await admin('POST', '/admin/people', { kind: 'team', name: 'Team member', specialty, visible: true, position: i });
+
+  // One person waiting for approval and one class idea, so the admin has something to answer.
+  await members.waiting('PUT', '/me/expert', { specialty: 'Feed and nutrition', bio: 'Sample text. What they have done with poultry, for how long and where goes here.', location: 'State', phone: '0803 000 0000', proof: 'Sample text. Their certificate, farm address or someone we can call.' });
+  await members.sample('POST', '/me/expert/ideas', { title: 'Vaccines for your first 100 birds', details: 'Which vaccines to ask for\nWhen to give each one\nHow to keep them cold' });
 
   // Saturdays at 10 am, Nigeria time (UTC+1).
   const saturday = (weeks) => { const d = new Date(); d.setUTCDate(d.getUTCDate() + ((6 - d.getUTCDay() + 7) % 7 || 7) + weeks * 7); d.setUTCHours(9, 0, 0, 0); return d.toISOString(); };
@@ -78,29 +85,7 @@ async function fill() {
   }
   for (const who of ['amina', 'chidi', 'efe']) await buy(who, first);
 
-  const chicks = `Most early losses come from cold, thirst or crowding. You can prevent all three with a little work before the chicks arrive.
-
-## Before they arrive
-Clean the room, spread dry litter and turn the heat on early. The floor should already be warm when you open the boxes.
-
-## Get the heat right
-Start at about 32 to 34°C at chick height, then bring it down by about 3°C each week. Watch the birds as well as the thermometer.
-
-| Huddled together | Too cold |
-| Spread out, panting | Too hot |
-| All on one side | A draught |
-| Moving and eating | Just right |
-
-## Check them every day
-Give clean water before feed. Remove wet litter. Write down how many birds you have, how much they eat and any that die. If several look sick, call a vet the same day.`;
-  const sample = 'This is sample text to show how the page looks. The real article, checked by the team, goes here.\n\n## A heading\nParagraphs, **bold words**, lists and pictures can all be added in the admin.\n\n- First point\n- Second point';
-  for (const [title, topic, image, summary, body] of [
-    ['Keeping hens outside', 'Housing', 'hens', 'Shade, a safe night house and a fence that keeps dogs out.'], ['Grading and selling eggs by the tray', 'Selling', 'eggs', 'Sort by size, keep them clean and agree the price first.'],
-    ['Keep visitors from bringing disease in', 'Health', 'house', 'Simple rules for shoes, hands, tools and new birds.'], ['Broilers or layers: which should you start with?', 'Getting started', 'broilers', 'Broilers sell in weeks. Layers take months, then pay every day they lay.'],
-    ['How to read what your birds leave in the feeder', 'Feed', 'feeders', 'What the leftovers say about the feed, the feeder and the birds.'], ['What 100 layers really cost to start', 'Money', 'trays', 'Birds, cages, feed and drugs, plus the costs people forget.'],
-    ['The first 14 days with your chicks', 'Getting started', 'chick', 'How warm, how much water, and what to check morning and night.', chicks]
-  ]) await admin('POST', '/admin/articles', { title, topic, summary, body: body || sample, imageId: await photo(image), status: 'published' });
-  await admin('POST', '/admin/articles', { title: 'Choosing litter for a wet season', topic: 'Housing', summary: '', body: sample, status: 'draft' });
+  addStarterArticles(db, files);
 
   const pdf = Buffer.from('%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 420 595]/Contents 4 0 R/Resources<</Font<</F1<</Type/Font/Subtype/Type1/BaseFont/Helvetica-Bold>>>>>>>>endobj\n4 0 obj<</Length 52>>stream\nBT /F1 24 Tf 60 480 Td (Sample e-book page) Tj ET \nendstream endobj\ntrailer<</Root 1 0 R>>\n%%EOF');
   const books = [];

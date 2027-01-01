@@ -29,6 +29,7 @@ import { registerAds } from './routes/ads.js';
 import { registerSponsorships } from './routes/sponsorships.js';
 import { registerTeam } from './routes/team.js';
 import { registerInstitute, phoneOf } from './routes/institute.js';
+import { registerExperts } from './routes/experts.js';
 import { createLedger } from './ledger.js';
 import { COUNTRIES, countryFromPlace } from './places.js';
 
@@ -1024,6 +1025,7 @@ export function createApp({ db, mailer, payments, video, config = {} }) {
   registerAds(kit);
   registerSponsorships(kit);
   registerInstitute(kit);
+  registerExperts(kit);
 
   route('GET', '/api/health', () => ({ ok: true }));
 

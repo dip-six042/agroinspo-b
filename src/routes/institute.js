@@ -45,6 +45,8 @@ export function registerInstitute(kit) {
     if (u) void mailer.send({ to: u.email, subject, text: `Hi ${u.name},\n\n${text}\n\nAgro Inspo\n${cfg.appUrl}` });
   };
 
+  kit.mailUser = mailUser;
+
   const whole = (v, name, { min = 0, max = 10_000_000, empty = null } = {}) => {
     if (v === '' || v === null || v === undefined) return empty;
     const n = Number(v);
@@ -142,6 +144,7 @@ export function registerInstitute(kit) {
     if (e.status === 'ended' || Date.now() >= endOf(e)) return 'ended';
     return e.status === 'live' || Date.now() >= new Date(e.starts_at).getTime() ? 'live' : 'upcoming';
   };
+  kit.webinarState = stateOf;
   const webinarView = (e, viewer) => {
     const admin = viewer?.role === 'admin';
     const start = new Date(e.starts_at).getTime();
@@ -266,11 +269,11 @@ export function registerInstitute(kit) {
       title: str(b.title, 'Title', { min: 5, max: 140 }), description: str(b.description, 'Short description', { min: 10, max: 2000 }), outline: str(b.outline, 'What people will learn', { max: 3000 }),
       durationMin: whole(b.durationMin, 'Length', { min: 15, max: 480 }), priceNgn: whole(b.priceNgn, 'Price', { max: 1_000_000, empty: 0 }), capacity: whole(b.capacity, 'Seats', { min: 1, max: 10_000 }),
       joinUrl: link(b.joinUrl, 'Joining link'), imageId: picture(b.imageId), recording: b.recording === true ? 1 : 0, published: b.published === true ? 1 : 0,
-      facilitatorId: b.facilitatorId ? String(b.facilitatorId) : null, fee: whole(b.facilitatorFeeNgn, 'Facilitator fee', { empty: 0 }), paid: b.facilitatorPaid === true ? 1 : 0, costs: whole(b.otherCostsNgn, 'Other costs', { empty: 0 })
+      facilitatorId: b.facilitatorId ? String(b.facilitatorId) : null, fee: whole(b.facilitatorFeeNgn, 'Expert fee', { empty: 0 }), paid: b.facilitatorPaid === true ? 1 : 0, costs: whole(b.otherCostsNgn, 'Other costs', { empty: 0 })
     };
     if (d.durationMin === null) throw bad('Choose how long the webinar is.');
     if (d.priceNgn > 0 && d.priceNgn < 100) throw bad('Paid tickets must cost at least ₦100. Use 0 for a free webinar.');
-    if (d.facilitatorId && !db.get("SELECT 1 FROM people WHERE id = ? AND kind = 'facilitator'", d.facilitatorId)) throw bad('Choose a facilitator from the list.');
+    if (d.facilitatorId && !db.get("SELECT 1 FROM people WHERE id = ? AND kind = 'facilitator'", d.facilitatorId)) throw bad('Choose an expert from the list.');
     const start = new Date(String(b.startsAt || ''));
     if (Number.isNaN(start.getTime())) throw bad('Choose the date and start time.');
     d.startsAt = start.toISOString();
@@ -561,6 +564,8 @@ export function registerInstitute(kit) {
         reports: count("SELECT COUNT(*) AS n FROM reports WHERE status = 'open'"), appeals: count("SELECT COUNT(*) AS n FROM appeals WHERE status = 'open'"),
         requests: count("SELECT COUNT(*) AS n FROM support_tickets WHERE status != 'resolved'"), messages: count('SELECT COUNT(*) AS n FROM contact_messages WHERE done_at IS NULL'),
         drafts: count("SELECT COUNT(*) AS n FROM articles WHERE status = 'draft'"), noLink: next && !next.joinUrl ? next.id : null,
+        experts: count("SELECT COUNT(*) AS n FROM expert_applications a JOIN users u ON u.id = a.user_id WHERE a.status = 'waiting' AND u.status = 'active'"),
+        ideas: count("SELECT COUNT(*) AS n FROM class_ideas i JOIN users u ON u.id = i.user_id WHERE i.status = 'new' AND u.status = 'active'"),
         contact: !setting('site_phone') && !setting('site_email'), policies: !setting('site_policies')
       },
       testPayments: kit.payments.mode !== 'live'
@@ -576,7 +581,7 @@ export function registerInstitute(kit) {
     { q: `%${String(q || '').slice(0, 80).replace(/[%_]/g, '')}%` }
   ).map((u) => ({
     id: u.id, name: u.name, email: u.email, phone: u.phone, status: u.status, emailVerified: !!u.email_verified, createdAt: u.created_at, webinars: u.webinars, books: u.books,
-    type: u.role === 'admin' ? 'Admin' : u.facilitator ? 'Facilitator' : 'Member'
+    type: u.role === 'admin' ? 'Admin' : u.facilitator ? 'Expert' : u.role === 'specialist' ? 'Expert, not approved' : 'Member'
   }));
   route('GET', '/api/admin/members', (ctx) => ({ members: members(ctx.query.get('q'), 200), total: count('SELECT COUNT(*) AS n FROM users') }), ADMIN);
 
